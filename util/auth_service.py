@@ -38,28 +38,27 @@ def validate_seed_token(user_id, user_seed_token):
 
 # validamos permisos del usuario para su peticion
 def check_permission(user_id, profile, endpoint, action):
+    """True si el perfil (que además pertenece al usuario) tiene `action` sobre `endpoint`.
+    Une los permisos de todas las filas del recurso; sin filas => False (403, no 500)."""
+    try:
+        profile = int(profile)
+    except (TypeError, ValueError):
+        return False
     with connection.cursor() as cursor:
         cursor.execute(
-            """SELECT 
-                    profile_action_permissions 
-                FROM 
-                    profile_action pa 
-                inner join profile p 
-                    on pa.profile_id = p.profile_id
-                    and pa.profile_id = %s
-                inner join user_profiles up 
-                    on up.profile_id = p.profile_id
-                where 
-                    up.user_id = %s
-                    and pa.profile_action_action = %s
-            """,
+            """SELECT pa.profile_action_permissions
+               FROM profile_action pa
+               INNER JOIN profile p ON pa.profile_id = p.profile_id
+               INNER JOIN user_profiles up ON up.profile_id = p.profile_id
+               WHERE pa.profile_id = %s
+                 AND up.user_id = %s
+                 AND pa.profile_action_action = %s""",
             [profile, user_id, endpoint]
         )
-        row = cursor.fetchone()
-        permissions = row[0].split("|")
-        if action in permissions:
-            return True
-        return False
+        permissions = set()
+        for (value,) in cursor.fetchall():
+            permissions.update(p.strip() for p in (value or "").split("|") if p.strip())
+    return action in permissions
 
 
 def require_permission(endpoint: str, action: str):
@@ -85,8 +84,6 @@ def require_permission(endpoint: str, action: str):
             }
             
             request.user = user
-
-            print(user)
 
             if not validate_seed_token(user_id, user_seed_token):
                 return JsonResponse({

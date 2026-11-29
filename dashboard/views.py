@@ -1,8 +1,14 @@
-from datetime import date
+from datetime import datetime
 from django.db import connection
+from django.utils import timezone
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
+from users.models import Profile
 from util.auth_service import require_permission
+from util.uploads.uploads import generate_download_url
+
+# IN_REVIEW es el estado por defecto de una asignación nueva: sigue pendiente para el jurado.
+PENDING_STATUSES = {"PENDING", "IN_REVIEW"}
 
 
 @csrf_exempt
@@ -64,13 +70,28 @@ def get_reviewer_dashboard(request):
     query_user_id = request.GET.get("user_id")
     if query_user_id:
         try:
-            target_user_id = int(query_user_id)
+            requested_user_id = int(query_user_id)
         except (TypeError, ValueError):
             return JsonResponse({
                 "success": False,
                 "message": "Parámetro user_id inválido.",
                 "data": None,
             }, status=400)
+        if requested_user_id != target_user_id:
+            # Anti-IDOR: solo un ADMIN puede consultar el dashboard de otro jurado.
+            try:
+                is_admin = Profile.objects.filter(
+                    pk=int(auth_user.get("profile_id")), profile_name="ADMIN"
+                ).exists()
+            except (TypeError, ValueError):
+                is_admin = False
+            if not is_admin:
+                return JsonResponse({
+                    "success": False,
+                    "message": "No tienes permiso para consultar el dashboard de otro usuario.",
+                    "data": None,
+                }, status=403)
+            target_user_id = requested_user_id
 
     if not target_user_id:
         return JsonResponse({
@@ -133,7 +154,7 @@ def get_reviewer_dashboard(request):
         columns = [col[0] for col in cursor.description]
         raw_rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
 
-    today = date.today()
+    today = timezone.localdate()
     total_assigned = len(raw_rows)
     pending_count = 0
     approved_count = 0
@@ -147,7 +168,7 @@ def get_reviewer_dashboard(request):
 
     for row in raw_rows:
         norm_status = (row["status"] or "PENDING").upper()
-        is_pending = norm_status == "PENDING"
+        is_pending = norm_status in PENDING_STATUSES
         is_approved = norm_status in ("APPROVED", "APROBADO")
         is_rejected = norm_status in ("REJECTED", "RECHAZADO")
         is_completed = not is_pending
@@ -162,6 +183,8 @@ def get_reviewer_dashboard(request):
                 rejected_count += 1
 
         deadline = row["evaluation_deadline"]
+        if isinstance(deadline, datetime):
+            deadline = timezone.localtime(deadline).date() if timezone.is_aware(deadline) else deadline.date()
         days_remaining = None
         is_overdue = False
         is_due_soon = False
@@ -195,7 +218,9 @@ def get_reviewer_dashboard(request):
                 continue
             if status_filter == "OVERDUE" and not is_overdue:
                 continue
-            if status_filter not in ("COMPLETED", "OVERDUE") and norm_status != status_filter:
+            if status_filter == "PENDING" and not is_pending:
+                continue
+            if status_filter not in ("PENDING", "COMPLETED", "OVERDUE") and norm_status != status_filter:
                 continue
 
         assignments.append({
@@ -215,7 +240,7 @@ def get_reviewer_dashboard(request):
             "days_remaining": days_remaining,
             "is_overdue": is_overdue,
             "is_due_soon": is_due_soon,
-            "article_attached_url": row["article_attached_url"],
+            "article_attached_url": generate_download_url(row["article_attached_url"]) if row["article_attached_url"] else None,
             "article_attached_version": row["article_attached_version"],
             "assigned_at": (
                 row["article_reviewer_created_at"].isoformat()
