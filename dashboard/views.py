@@ -10,6 +10,49 @@ from util.uploads.uploads import generate_download_url
 # IN_REVIEW es el estado por defecto de una asignación nueva: sigue pendiente para el jurado.
 PENDING_STATUSES = {"PENDING", "IN_REVIEW"}
 
+MONTH_NAMES_ES = {
+    1: "Ene", 2: "Feb", 3: "Mar", 4: "Abr",
+    5: "May", 6: "Jun", 7: "Jul", 8: "Ago",
+    9: "Sep", 10: "Oct", 11: "Nov", 12: "Dic",
+}
+
+
+def _build_monthly_series(month_counts, today):
+    """
+    Construye una serie mensual continua (rellenando con 0 los meses sin asignaciones)
+    cubriendo al menos los últimos 6 meses hasta el mes actual.
+    """
+    end_ym = (today.year, today.month)
+    # 5 meses atrás + mes actual = 6 meses por defecto
+    start_year = today.year
+    start_month = today.month - 5
+    while start_month <= 0:
+        start_month += 12
+        start_year -= 1
+    start_ym = (start_year, start_month)
+
+    if month_counts:
+        min_ym = min(month_counts.keys())
+        if min_ym < start_ym:
+            start_ym = min_ym
+
+    series = []
+    cur_y, cur_m = start_ym
+    while (cur_y, cur_m) <= end_ym:
+        key = f"{cur_y:04d}-{cur_m:02d}"
+        label = f"{MONTH_NAMES_ES[cur_m]} {cur_y}"
+        series.append({
+            "month": key,
+            "label": label,
+            "assigned": month_counts.get((cur_y, cur_m), 0),
+        })
+        cur_m += 1
+        if cur_m > 12:
+            cur_m = 1
+            cur_y += 1
+
+    return series
+
 
 @csrf_exempt
 def get_metrics(request):
@@ -54,8 +97,8 @@ def get_metrics(request):
 def get_reviewer_dashboard(request):
     """
     GET /api/v1/dashboard/reviewer
-    Retorna métricas de evaluación, distribución por tópico y listado de artículos
-    asignados al jurado autenticado.
+    Retorna métricas de evaluación, distribución por tópico, serie mensual y listado
+    de artículos asignados al jurado autenticado.
     """
     if request.method != "GET":
         return JsonResponse({
@@ -164,6 +207,7 @@ def get_reviewer_dashboard(request):
     due_soon_count = 0
 
     topic_map = {}
+    month_counts = {}
     assignments = []
 
     for row in raw_rows:
@@ -181,6 +225,15 @@ def get_reviewer_dashboard(request):
                 approved_count += 1
             elif is_rejected:
                 rejected_count += 1
+
+        created_at = row["article_reviewer_created_at"]
+        if created_at is not None:
+            if isinstance(created_at, datetime):
+                local_dt = timezone.localtime(created_at) if timezone.is_aware(created_at) else created_at
+                ym = (local_dt.year, local_dt.month)
+            else:
+                ym = (created_at.year, created_at.month)
+            month_counts[ym] = month_counts.get(ym, 0) + 1
 
         deadline = row["evaluation_deadline"]
         if isinstance(deadline, datetime):
@@ -255,6 +308,7 @@ def get_reviewer_dashboard(request):
         })
 
     completion_rate = round((completed_count / total_assigned) * 100, 1) if total_assigned > 0 else 0.0
+    by_month = _build_monthly_series(month_counts, today)
 
     return JsonResponse({
         "success": True,
@@ -272,6 +326,7 @@ def get_reviewer_dashboard(request):
                 "completion_rate": completion_rate,
             },
             "by_topic": list(topic_map.values()),
+            "by_month": by_month,
             "assignments": assignments,
         },
     }, status=200)
