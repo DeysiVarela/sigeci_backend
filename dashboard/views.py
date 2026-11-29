@@ -9,6 +9,7 @@ from util.uploads.uploads import generate_download_url
 
 # IN_REVIEW es el estado por defecto de una asignación nueva: sigue pendiente para el jurado.
 PENDING_STATUSES = {"PENDING", "IN_REVIEW"}
+ALLOWED_REVIEWER_PROFILES = {"ADMIN", "REVIEWER", "JURADO", "COMMITTEE", "COMITE"}
 
 MONTH_NAMES_ES = {
     1: "Ene", 2: "Feb", 3: "Mar", 4: "Abr",
@@ -110,6 +111,26 @@ def get_reviewer_dashboard(request):
     auth_user = request.user if isinstance(request.user, dict) else {}
     target_user_id = auth_user.get("user_id")
 
+    if not target_user_id:
+        return JsonResponse({
+            "success": False,
+            "message": "No se pudo determinar el usuario jurado autenticado.",
+            "data": None,
+        }, status=401)
+
+    try:
+        user_profile = Profile.objects.filter(pk=int(auth_user.get("profile_id"))).first()
+    except (TypeError, ValueError):
+        user_profile = None
+
+    profile_name = (user_profile.profile_name or "").strip().upper() if user_profile else ""
+    if profile_name not in ALLOWED_REVIEWER_PROFILES:
+        return JsonResponse({
+            "success": False,
+            "message": "No tienes permiso para acceder al panel de jurado.",
+            "data": None,
+        }, status=403)
+
     query_user_id = request.GET.get("user_id")
     if query_user_id:
         try:
@@ -122,26 +143,13 @@ def get_reviewer_dashboard(request):
             }, status=400)
         if requested_user_id != target_user_id:
             # Anti-IDOR: solo un ADMIN puede consultar el dashboard de otro jurado.
-            try:
-                is_admin = Profile.objects.filter(
-                    pk=int(auth_user.get("profile_id")), profile_name="ADMIN"
-                ).exists()
-            except (TypeError, ValueError):
-                is_admin = False
-            if not is_admin:
+            if profile_name != "ADMIN":
                 return JsonResponse({
                     "success": False,
                     "message": "No tienes permiso para consultar el dashboard de otro usuario.",
                     "data": None,
                 }, status=403)
             target_user_id = requested_user_id
-
-    if not target_user_id:
-        return JsonResponse({
-            "success": False,
-            "message": "No se pudo determinar el usuario jurado autenticado.",
-            "data": None,
-        }, status=401)
 
     status_filter = (request.GET.get("status") or "").strip().upper()
 
@@ -215,7 +223,6 @@ def get_reviewer_dashboard(request):
         is_pending = norm_status in PENDING_STATUSES
         is_approved = norm_status in ("APPROVED", "APROBADO")
         is_rejected = norm_status in ("REJECTED", "RECHAZADO")
-        is_completed = not is_pending
 
         if is_pending:
             pending_count += 1
