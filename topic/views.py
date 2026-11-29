@@ -94,7 +94,7 @@ def get_topic(request, topic_id):
 
 
 @csrf_exempt
-@require_permission(endpoint="article", action="create")
+@require_permission(endpoint="topic", action="create")
 def create_topic(request):
     """Crear un nuevo tópico."""
     if request.method != "POST":
@@ -175,7 +175,7 @@ def create_topic(request):
 
 
 @csrf_exempt
-@require_permission(endpoint="article", action="update")
+@require_permission(endpoint="topic", action="update")
 def update_topic(request, topic_id):
     """Actualizar un tópico existente."""
     if request.method not in ("PUT", "PATCH"):
@@ -283,7 +283,7 @@ def update_topic(request, topic_id):
 
 
 @csrf_exempt
-@require_permission(endpoint="article", action="delete")
+@require_permission(endpoint="topic", action="delete")
 def delete_topic(request, topic_id):
     """Eliminar lógicamente un tópico."""
     if request.method != "DELETE":
