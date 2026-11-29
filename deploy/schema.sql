@@ -1,6 +1,6 @@
 -- ==============================================================================
 -- SCHEMA SQL: SIGECI - Sistema de Gestión de Congresos / Eventos e Investigaciones
--- Generado a partir de: desarrollo-1-db.drawio.svg
+-- Sincronizado con el esquema real de Supabase y migraciones Django
 -- Motor de Base de Datos: PostgreSQL (Supabase Compatible)
 -- ==============================================================================
 
@@ -35,7 +35,7 @@ CREATE TABLE users(
     user_active BOOLEAN NOT NULL DEFAULT TRUE,
     user_delete BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Columnas de Auditoría (Definición: ...)
+    -- Columnas de Auditoría
     user_created_by INT REFERENCES users (user_id),
     user_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     user_updated_by INT REFERENCES users (user_id),
@@ -47,13 +47,11 @@ COMMENT ON TABLE users IS 'Usuarios registrados con método de autenticación y 
 -- ==============================================================================
 -- 3. TABLA: profile_action
 -- Permisos y acciones asignadas a cada perfil sobre los módulos
--- Módulos (action): 'article', 'event', 'application'
--- Permisos (permissions): 'view|create|update|delete|active|inactive|download'
 -- ==============================================================================
 CREATE TABLE profile_action(
     profile_action_id SERIAL PRIMARY KEY,
     profile_id INT NOT NULL REFERENCES profile (profile_id),
-    profile_action_action VARCHAR(60) NOT NULL,      -- 'article' | 'event' | 'application'
+    profile_action_action VARCHAR(60) NOT NULL,      -- 'article' | 'event' | 'application' | 'users' | 'home' | 'evaluation' | 'me'
     profile_action_visibility BOOLEAN NOT NULL DEFAULT TRUE,
     profile_action_permissions VARCHAR(60) NOT NULL, -- 'view|create|update|delete|active|inactive|download'
     profile_action_order int NOT NULL,
@@ -74,7 +72,7 @@ CREATE TABLE topic(
     topic_active BOOLEAN NOT NULL DEFAULT TRUE,
     topic_delete BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Columnas de Auditoría (Definición: ...)
+    -- Columnas de Auditoría
     topic_created_by INT REFERENCES users (user_id),
     topic_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     topic_updated_by INT REFERENCES users (user_id),
@@ -101,11 +99,13 @@ CREATE TABLE article(
     topic_id INT NOT NULL REFERENCES topic (topic_id),
     article TEXT NOT NULL,                           -- Contenido o cuerpo del artículo
     article_date timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    article_status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
+    article_order INT NOT NULL DEFAULT 0,
     article_copyright_url TEXT,
     article_active BOOLEAN NOT NULL DEFAULT TRUE,
     article_delete BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Columnas de Auditoría (Definición: ...)
+    -- Columnas de Auditoría
     article_created_by INT REFERENCES users (user_id), -- Autor / creador del artículo
     article_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     article_updated_by INT REFERENCES users (user_id),
@@ -127,7 +127,7 @@ CREATE TABLE coauthor(
     coauthor_active BOOLEAN NOT NULL DEFAULT TRUE,
     coauthor_delete BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Columnas de Auditoría (Definición: ...)
+    -- Columnas de Auditoría
     coauthor_created_by INT REFERENCES users (user_id),
     coauthor_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     coauthor_updated_by INT REFERENCES users (user_id),
@@ -148,7 +148,7 @@ CREATE TABLE article_attached(
     article_attached_active BOOLEAN NOT NULL DEFAULT TRUE,
     article_attached_delete BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Columnas de Auditoría (Definición: ...)
+    -- Columnas de Auditoría
     article_attached_created_by INT REFERENCES users (user_id),
     article_attached_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     article_attached_updated_by INT REFERENCES users (user_id),
@@ -160,7 +160,7 @@ COMMENT ON TABLE article_attached IS 'Archivos adjuntos y control de versiones d
 -- ==============================================================================
 -- 8. TABLA: article_reviewer
 -- Evaluaciones asignadas a revisores sobre un artículo y su adjunto
--- Veredicto en diagrama: 'REJECTED' | 'APPROVED' (estados previos: 'IN_REVIEW' | 'PENDING')
+-- Veredicto: 'REJECTED' | 'APPROVED' (estados previos: 'IN_REVIEW' | 'PENDING')
 -- ==============================================================================
 CREATE TABLE article_reviewer(
     article_reviewer_id SERIAL PRIMARY KEY,
@@ -169,10 +169,11 @@ CREATE TABLE article_reviewer(
     user_id INT NOT NULL REFERENCES users (user_id),
     status VARCHAR(50) NOT NULL DEFAULT 'IN_REVIEW' CHECK (status IN ('REJECTED', 'APPROVED', 'IN_REVIEW', 'PENDING')),
     comment TEXT,
+    evaluation_deadline DATE,
     article_reviewer_active BOOLEAN NOT NULL DEFAULT TRUE,
     article_reviewer_delete BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Columnas de Auditoría (Definición: ...)
+    -- Columnas de Auditoría
     article_reviewer_created_by INT REFERENCES users (user_id),
     article_reviewer_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     article_reviewer_updated_by INT REFERENCES users (user_id),
@@ -183,8 +184,8 @@ COMMENT ON TABLE article_reviewer IS 'Asignaciones de revisión y veredictos (RE
 
 -- ==============================================================================
 -- 9. TABLA: event
--- Congresos, conferencias o eventos académicos y sus ventanas de fechas
--- Nota del diagrama en event_date: "Restriccion: dia de semana" (Lunes=1 .. Viernes=5)
+-- Congresos, conferencias o eventos académicos
+-- Nota en event_date: "Restriccion: dia de semana" (Lunes=1 .. Viernes=5)
 -- ==============================================================================
 CREATE TABLE event(
     event_id SERIAL PRIMARY KEY,
@@ -193,24 +194,15 @@ CREATE TABLE event(
     event_address VARCHAR(255),
     event_date timestamp with time zone NOT NULL
         CONSTRAINT chk_event_date_weekday CHECK (EXTRACT(ISODOW FROM event_date) BETWEEN 1 AND 5),
-    event_application_date timestamp with time zone NOT NULL,
-    event_review_end_date timestamp with time zone NOT NULL,
-    event_fix_application_date timestamp with time zone,
-    event_fix_review_end_date timestamp with time zone,
-    event_post_date timestamp with time zone,
-    event_review_post_date timestamp with time zone,
-    event_post_schedule timestamp with time zone,
-    event_active BOOLEAN NOT NULL DEFAULT TRUE,
-    event_delete BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Columnas de Auditoría (Definición: ...)
+    -- Columnas de Auditoría
     event_created_by INT REFERENCES users (user_id),
     event_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     event_updated_by INT REFERENCES users (user_id),
     event_updated_at timestamp with time zone
 );
 
-COMMENT ON TABLE event IS 'Eventos, congresos y cronograma de fechas de postulación/revisión';
+COMMENT ON TABLE event IS 'Eventos y congresos académicos';
 
 -- ==============================================================================
 -- 10. TABLA: application
@@ -224,7 +216,7 @@ CREATE TABLE application(
     application_active BOOLEAN NOT NULL DEFAULT TRUE,
     application_delete BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Columnas de Auditoría (Definición: ...)
+    -- Columnas de Auditoría
     application_created_by INT REFERENCES users (user_id),
     application_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     application_updated_by INT REFERENCES users (user_id),
@@ -270,7 +262,6 @@ CREATE INDEX IF NOT EXISTS idx_schedule_application ON schedule(application_id);
 -- ==============================================================================
 
 -- 1. Trigger para actualizar el estado de la postulación a 'IN_REVIEW' al agregar nueva versión adjunta
--- (Nota del diagrama en article_attached: "Actualicemos la version - Articulo lo debemos actualizar a revision")
 CREATE OR REPLACE FUNCTION fn_on_new_article_attached()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -291,7 +282,6 @@ FOR EACH ROW
 EXECUTE FUNCTION fn_on_new_article_attached();
 
 -- 2. Trigger de actualización de estados de la aplicación al registrar veredicto del revisor
--- (Nota del diagrama en article_reviewer: "Disparar trigger de actualizacion de estados de la aplicacion")
 CREATE OR REPLACE FUNCTION fn_on_article_reviewer_verdict()
 RETURNS TRIGGER AS $$
 DECLARE
