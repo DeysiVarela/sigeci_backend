@@ -585,3 +585,66 @@ class MyPasswordView(SigeciAPIView):
             "message": "Contraseña actualizada con éxito.",
             "data": None,
         }, status=status.HTTP_200_OK)
+
+
+class MyAccountDeleteView(SigeciAPIView):
+    """
+    POST /api/v1/users/me/delete/ — Auto-eliminación de la cuenta propia (borrado lógico).
+    Body: { "user_password": "..." }
+    """
+
+    @require_permission_drf(endpoint="me", action="delete")
+    def post(self, request):
+        user_id = request.user.get("user_id")
+        user = User.objects.filter(pk=user_id, user_active=True, user_delete=False).first()
+        if user is None:
+            return Response({
+                "success": False,
+                "message": "Usuario no encontrado.",
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        if user.user_provider != User.PROVIDER_ACCOUNT:
+            return Response({
+                "success": False,
+                "message": "Tu cuenta no usa contraseña propia; contacta a un administrador.",
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        user_password = request.data.get("user_password") or ""
+        if not user_password:
+            return Response({
+                "success": False,
+                "message": "Debes ingresar tu contraseña actual para confirmar.",
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        if not user.check_password(user_password):
+            return Response({
+                "success": False,
+                "message": "La contraseña actual no es correcta.",
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        if _is_last_admin(user.user_id):
+            return Response({
+                "success": False,
+                "message": "No puedes eliminar tu cuenta porque eres el único administrador activo.",
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            user.user_delete = True
+            user.user_active = False
+            user.user_updated_by_id = user.user_id
+            user.user_updated_at = timezone.now()
+            user.user_seed_token = str(uuid.uuid4())
+            user.save(update_fields=[
+                "user_delete",
+                "user_active",
+                "user_updated_by",
+                "user_updated_at",
+                "user_seed_token",
+            ])
+            user.reset_pins.filter(used_at__isnull=True).update(used_at=timezone.now())
+
+        return Response({
+            "success": True,
+            "message": "Tu cuenta ha sido desactivada con éxito.",
+            "data": None,
+        }, status=status.HTTP_200_OK)
