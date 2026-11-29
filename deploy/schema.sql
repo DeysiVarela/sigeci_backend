@@ -99,8 +99,6 @@ CREATE TABLE article(
     topic_id INT NOT NULL REFERENCES topic (topic_id),
     article TEXT NOT NULL,                           -- Contenido o cuerpo del artículo
     article_date timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    article_status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
-    article_order INT NOT NULL DEFAULT 0,
     article_copyright_url TEXT,
     article_active BOOLEAN NOT NULL DEFAULT TRUE,
     article_delete BOOLEAN NOT NULL DEFAULT FALSE,

@@ -1,13 +1,13 @@
 import json
 from datetime import datetime, time, timedelta
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.http import JsonResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime, parse_time
 
-from article.models import Article, Topic
+from article.models import Topic
 from util.auth_service import require_permission
 from .models import Event, Schedule
 
@@ -45,7 +45,66 @@ def _parse_schedule_time(value):
     return None
 
 
-def _build_topics_summary(schedules):
+def _get_topic_articles_for_event(event_id, topic_id):
+    """
+    Obtiene los artículos de un tópico ordenados según la programación oficial
+    en `schedule` + `application` para ese evento (MER oficial).
+    """
+    if topic_id is None:
+        return []
+
+    sql = """
+        SELECT
+            a.article_id,
+            a.article_subject,
+            a.article_description,
+            a.article_created_by,
+            COALESCE(app.application_status, 'PENDING') AS article_status,
+            MIN(s.schedule_hour) AS scheduled_hour,
+            MIN(s.schedule_id) AS first_schedule_id
+        FROM article a
+        LEFT JOIN application app
+            ON app.article_id = a.article_id
+           AND app.event_id = %s
+           AND app.application_active = TRUE
+           AND app.application_delete = FALSE
+        LEFT JOIN schedule s
+            ON s.event_id = %s
+           AND s.topic_id = a.topic_id
+           AND s.application_id = app.application_id
+        WHERE a.topic_id = %s
+          AND a.article_active = TRUE
+          AND a.article_delete = FALSE
+        GROUP BY
+            a.article_id,
+            a.article_subject,
+            a.article_description,
+            a.article_created_by,
+            app.application_status
+        ORDER BY
+            MIN(s.schedule_hour) ASC NULLS LAST,
+            MIN(s.schedule_id) ASC NULLS LAST,
+            a.article_id ASC
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(sql, [event_id, event_id, topic_id])
+        rows = cursor.fetchall()
+
+    return [
+        {
+            "article_id": row[0],
+            "article_subject": row[1],
+            "article_description": row[2],
+            "article_created_by": row[3],
+            "article_status": row[4],
+            "article_order": idx,
+            "schedule_hour": row[5].strftime("%H:%M") if row[5] else None,
+        }
+        for idx, row in enumerate(rows, start=1)
+    ]
+
+
+def _build_topics_summary(schedules, event_id=None):
     """Agrupa las franjas de un evento por tópico respetando el orden horario."""
     grouped = []
     index_by_topic = {}
@@ -54,24 +113,8 @@ def _build_topics_summary(schedules):
         tid = item.topic_id
         key = tid if tid is not None else "unassigned"
         if key not in index_by_topic:
-            topic_articles = []
-            if tid is not None:
-                qs_articles = Article.objects.filter(
-                    topic_id=tid,
-                    article_active=True,
-                    article_delete=False,
-                ).order_by("article_order", "article_id")
-                topic_articles = [
-                    {
-                        "article_id": art.article_id,
-                        "article_subject": art.article_subject,
-                        "article_description": art.article_description,
-                        "article_order": art.article_order,
-                        "article_status": art.article_status,
-                        "article_created_by": art.article_created_by_id,
-                    }
-                    for art in qs_articles
-                ]
+            target_ev_id = event_id if event_id is not None else item.event_id
+            topic_articles = _get_topic_articles_for_event(target_ev_id, tid) if tid is not None else []
 
             entry = {
                 "topic_order": len(grouped) + 1,
@@ -152,7 +195,6 @@ def create_event(request):
     if event_dt is None:
         return JsonResponse({"success": False, "message": "La fecha del evento es obligatoria o tiene un formato inválido.", "data": None}, status=400)
 
-    # Restricción de negocio: día hábil (Lunes=1 .. Viernes=5)
     local_dt = timezone.localtime(event_dt)
     if local_dt.isoweekday() > 5:
         return JsonResponse({
@@ -195,7 +237,7 @@ def detail_event(request, event_id):
 
     payload = event.to_dict()
     payload["schedules"] = [s.to_dict() for s in schedules]
-    payload["topics"] = _build_topics_summary(schedules)
+    payload["topics"] = _build_topics_summary(schedules, event_id=event.event_id)
 
     return JsonResponse({
         "success": True,
@@ -274,7 +316,7 @@ def delete_event(request, event_id):
 
 
 # ==============================================================================
-# SCHEDULE (CRUD + ORDEN DE TOPICS Y ARTÍCULOS)
+# SCHEDULE (CRUD + ORDEN DE TOPICS Y ARTÍCULOS VÍA SCHEDULE/APPLICATION)
 # ==============================================================================
 
 @require_permission(endpoint="event", action="view")
@@ -292,7 +334,8 @@ def list_schedules(request, event_id=None):
     target_event_id = event_id or request.GET.get("event_id")
     if target_event_id:
         try:
-            qs = qs.filter(event_id=int(target_event_id))
+            target_event_id = int(target_event_id)
+            qs = qs.filter(event_id=target_event_id)
         except (TypeError, ValueError):
             return JsonResponse({"success": False, "message": "event_id inválido.", "data": None}, status=400)
 
@@ -309,7 +352,7 @@ def list_schedules(request, event_id=None):
         "success": True,
         "message": "Programación obtenida con éxito.",
         "data": [s.to_dict() for s in schedules],
-        "topics": _build_topics_summary(schedules) if target_event_id else [],
+        "topics": _build_topics_summary(schedules, event_id=target_event_id) if target_event_id else [],
     }, status=200)
 
 
@@ -458,11 +501,7 @@ def delete_schedule(request, schedule_id):
 def reorder_event_topics(request, event_id):
     """
     PUT/POST /api/v1/event/<event_id>/schedule/reorder-topics
-    Reordena los tópicos dentro de la agenda de un evento.
-    Body aceptado:
-      - { "topic_ids": [3, 1, 2], "start_hour": "08:00", "slot_minutes": 30 }
-      - o { "schedule_ids": [12, 8, 15], "start_hour": "08:00", "slot_minutes": 30 }
-    Si no se envía start_hour, reutiliza las franjas horarias existentes en orden ascendente.
+    Reordena los tópicos dentro de la agenda de un evento ajustando `schedule_hour`.
     """
     if request.method not in ("PUT", "PATCH", "POST"):
         return JsonResponse({"success": False, "message": "Método no permitido.", "data": None}, status=405)
@@ -552,7 +591,7 @@ def reorder_event_topics(request, event_id):
         "data": {
             "event_id": event.event_id,
             "schedules": [s.to_dict() for s in refreshed],
-            "topics": _build_topics_summary(refreshed),
+            "topics": _build_topics_summary(refreshed, event_id=event.event_id),
         },
     }, status=200)
 
@@ -561,7 +600,8 @@ def reorder_event_topics(request, event_id):
 def reorder_topic_articles(request, event_id, topic_id):
     """
     PUT/POST /api/v1/event/<event_id>/topic/<topic_id>/reorder-articles
-    Actualiza article_order de los artículos asociados a un tópico del evento.
+    Persiste el orden de presentación de los artículos de un tópico en `schedule` + `application`
+    (sin modificar la tabla `article`, siguiendo el MER oficial).
     Body: { "article_ids": [10, 4, 7] }
     """
     if request.method not in ("PUT", "PATCH", "POST"):
@@ -581,36 +621,101 @@ def reorder_topic_articles(request, event_id, topic_id):
         }, status=400)
 
     user_id = request.user.get("user_id") if isinstance(request.user, dict) else None
-    now = timezone.now()
 
     with transaction.atomic():
-        for order_idx, raw_id in enumerate(article_ids, start=1):
-            Article.objects.filter(
-                article_id=int(raw_id),
-                topic_id=topic_id,
-                article_delete=False,
-            ).update(
-                article_order=order_idx,
-                article_updated_by_id=user_id,
-                article_updated_at=now,
+        with connection.cursor() as cursor:
+            # Hora base del tópico dentro del evento (si ya tiene franja asignada)
+            cursor.execute(
+                """
+                SELECT MIN(schedule_hour)
+                FROM schedule
+                WHERE event_id = %s AND topic_id = %s
+                """,
+                [event.event_id, topic_id],
+            )
+            row_base = cursor.fetchone()
+            base_hour = row_base[0] if row_base and row_base[0] else time(8, 0)
+            base_dt = datetime.combine(datetime.today().date(), base_hour)
+
+            # Limpiamos slots previos vinculados a aplicaciones de artículos de este tópico en este evento
+            # (manteniendo intacta la franja cabecera del tópico con application_id IS NULL)
+            cursor.execute(
+                """
+                DELETE FROM schedule
+                WHERE event_id = %s
+                  AND topic_id = %s
+                  AND application_id IS NOT NULL
+                """,
+                [event.event_id, topic_id],
             )
 
-    articles = Article.objects.filter(
-        topic_id=topic_id,
-        article_active=True,
-        article_delete=False,
-    ).order_by("article_order", "article_id")
+            for idx, raw_art_id in enumerate(article_ids):
+                art_id = int(raw_art_id)
+
+                # Verificar que el artículo exista y pertenezca al tópico
+                cursor.execute(
+                    """
+                    SELECT article_id
+                    FROM article
+                    WHERE article_id = %s
+                      AND topic_id = %s
+                      AND article_active = TRUE
+                      AND article_delete = FALSE
+                    LIMIT 1
+                    """,
+                    [art_id, topic_id],
+                )
+                if not cursor.fetchone():
+                    continue
+
+                # Buscar o crear su postulación oficial en `application`
+                cursor.execute(
+                    """
+                    SELECT application_id
+                    FROM application
+                    WHERE article_id = %s
+                      AND event_id = %s
+                      AND application_delete = FALSE
+                    ORDER BY application_id ASC
+                    LIMIT 1
+                    """,
+                    [art_id, event.event_id],
+                )
+                app_row = cursor.fetchone()
+                if app_row:
+                    application_id = app_row[0]
+                else:
+                    cursor.execute(
+                        """
+                        INSERT INTO application (
+                            article_id,
+                            event_id,
+                            application_status,
+                            application_active,
+                            application_delete,
+                            application_created_by,
+                            application_created_at
+                        )
+                        VALUES (%s, %s, 'PENDING', TRUE, FALSE, %s, CURRENT_TIMESTAMP)
+                        RETURNING application_id
+                        """,
+                        [art_id, event.event_id, user_id],
+                    )
+                    application_id = cursor.fetchone()[0]
+
+                slot_hour = (base_dt + timedelta(minutes=idx)).time()
+                cursor.execute(
+                    """
+                    INSERT INTO schedule (event_id, topic_id, application_id, schedule_hour)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    [event.event_id, topic_id, application_id, slot_hour],
+                )
+
+    articles = _get_topic_articles_for_event(event.event_id, topic_id)
 
     return JsonResponse({
         "success": True,
         "message": "Orden de artículos del tópico actualizado exitosamente.",
-        "data": [
-            {
-                "article_id": art.article_id,
-                "article_subject": art.article_subject,
-                "article_order": art.article_order,
-                "article_status": art.article_status,
-            }
-            for art in articles
-        ],
+        "data": articles,
     }, status=200)

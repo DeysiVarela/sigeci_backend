@@ -62,8 +62,6 @@ class Article(models.Model):
     article = models.TextField()
     article_date = models.DateField(null=True, blank=True)
     article_copyright_url = models.URLField(blank=True, null=True)
-    article_order = models.IntegerField(default=0)
-    article_status = models.CharField(max_length=50, default="PENDING")
     article_active = models.BooleanField(default=True)
     article_delete = models.BooleanField(default=False)
 
@@ -115,8 +113,6 @@ class Article(models.Model):
             "article": self.article,
             "article_date": str(self.article_date) if self.article_date else None,
             "article_copyright_url": self.article_copyright_url,
-            "article_order": self.article_order,
-            "article_status": self.article_status,
             "article_active": self.article_active,
             "article_delete": self.article_delete,
             "article_created_by": self.article_created_by_id,
