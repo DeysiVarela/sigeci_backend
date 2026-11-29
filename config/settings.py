@@ -90,6 +90,7 @@ INSTALLED_APPS = [
     'auth_api',
     'notifications',
     'Login',
+    'topic',
     'article',
     'dashboard',
 ]

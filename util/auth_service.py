@@ -37,7 +37,7 @@ def validate_seed_token(user_id, user_seed_token):
 
 
 # validamos permisos del usuario para su peticion
-def check_permission(user_id, endpoint, action):
+def check_permission(user_id, profile, endpoint, action):
     with connection.cursor() as cursor:
         cursor.execute(
             """SELECT 
@@ -45,14 +45,15 @@ def check_permission(user_id, endpoint, action):
                 FROM 
                     profile_action pa 
                 inner join profile p 
-                    on pa.profile_id = p.profile_id 
+                    on pa.profile_id = p.profile_id
+                    and pa.profile_id = %s
                 inner join user_profiles up 
                     on up.profile_id = p.profile_id
                 where 
                     up.user_id = %s
                     and pa.profile_action_action = %s
             """,
-            [user_id, endpoint]
+            [profile, user_id, endpoint]
         )
         row = cursor.fetchone()
         permissions = row[0].split("|")
@@ -85,6 +86,8 @@ def require_permission(endpoint: str, action: str):
             
             request.user = user
 
+            print(user)
+
             if not validate_seed_token(user_id, user_seed_token):
                 return JsonResponse({
                     "message": Codes.NOT_PERMISSION.value,
@@ -93,7 +96,7 @@ def require_permission(endpoint: str, action: str):
                     "action": "closeSession"
                 }, status=401)
             
-            if not check_permission(user_id, endpoint, action):
+            if not check_permission(user_id, profile, endpoint, action):
                 return JsonResponse({
                     "message": Codes.NOT_PERMISSION.value,
                     "success": False,
@@ -137,7 +140,7 @@ def require_permission_drf(endpoint: str, action: str):
                     "action": "closeSession"
                 }, status=401)
 
-            if not check_permission(user_id, endpoint, action):
+            if not check_permission(user_id, profile, endpoint, action):
                 return Response({
                     "message": Codes.NOT_PERMISSION.value,
                     "success": False,

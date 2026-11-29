@@ -109,7 +109,7 @@ class Article(models.Model):
             "article_subject": self.article_subject,
             "article_description": self.article_description,
             "topic_id": self.topic_id_id,
-            "topic_name": self.topic_id.topic_subject if self.topic_id_id and self.topic_id else None,
+            "topic_subject": self.topic_id.topic_subject if self.topic_id_id and self.topic_id else None,
             "article": self.article,
             "article_date": str(self.article_date) if self.article_date else None,
             "article_copyright_url": self.article_copyright_url,

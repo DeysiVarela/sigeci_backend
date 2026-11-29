@@ -10,8 +10,6 @@ ALLOWED = {
 }
 MAX_SIZE = 30 * 1024 * 1024  # 30 MB
 
-
-@csrf_exempt
 @require_permission(endpoint="article", action="create")
 def sign_url(request):
     if request.method != "POST":

@@ -18,6 +18,7 @@ urlpatterns = [
     path('api/v1/', include('Login.urls')),
     path('api/v1/', include('users.urls')),
     path('api/v1/', include('dashboard.urls')),
+    path('api/v1/', include('topic.urls')),
     path('api/v1/', include('article.urls')),
     path('api/v1/', include('uploads.urls')),
 ]
