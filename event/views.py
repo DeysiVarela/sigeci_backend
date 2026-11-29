@@ -48,7 +48,8 @@ def _parse_schedule_time(value):
 def _get_topic_articles_for_event(event_id, topic_id):
     """
     Obtiene los artículos de un tópico ordenados según la programación oficial
-    en `schedule` + `application` para ese evento (MER oficial).
+    en `schedule` (`schedule.application_id` -> `article.article_id`) y su estado
+    actual desde `article_reviewer.status`.
     """
     if topic_id is None:
         return []
@@ -59,19 +60,27 @@ def _get_topic_articles_for_event(event_id, topic_id):
             a.article_subject,
             a.article_description,
             a.article_created_by,
-            COALESCE(app.application_status, 'PENDING') AS article_status,
+            COALESCE(rev.status, 'PENDING') AS article_status,
             MIN(s.schedule_hour) AS scheduled_hour,
             MIN(s.schedule_id) AS first_schedule_id
         FROM article a
-        LEFT JOIN application app
-            ON app.article_id = a.article_id
-           AND app.event_id = %s
-           AND app.application_active = TRUE
-           AND app.application_delete = FALSE
         LEFT JOIN schedule s
             ON s.event_id = %s
            AND s.topic_id = a.topic_id
-           AND s.application_id = app.application_id
+           AND s.application_id = a.article_id
+        LEFT JOIN LATERAL (
+            SELECT
+                CASE
+                    WHEN BOOL_OR(ar.status = 'REJECTED') THEN 'REJECTED'
+                    WHEN COUNT(*) > 0 AND BOOL_AND(ar.status = 'APPROVED') THEN 'APPROVED'
+                    WHEN COUNT(*) > 0 THEN MAX(ar.status)
+                    ELSE 'PENDING'
+                END AS status
+            FROM article_reviewer ar
+            WHERE ar.article_id = a.article_id
+              AND ar.article_reviewer_active = TRUE
+              AND ar.article_reviewer_delete = FALSE
+        ) rev ON TRUE
         WHERE a.topic_id = %s
           AND a.article_active = TRUE
           AND a.article_delete = FALSE
@@ -80,14 +89,14 @@ def _get_topic_articles_for_event(event_id, topic_id):
             a.article_subject,
             a.article_description,
             a.article_created_by,
-            app.application_status
+            rev.status
         ORDER BY
             MIN(s.schedule_hour) ASC NULLS LAST,
             MIN(s.schedule_id) ASC NULLS LAST,
             a.article_id ASC
     """
     with connection.cursor() as cursor:
-        cursor.execute(sql, [event_id, event_id, topic_id])
+        cursor.execute(sql, [event_id, topic_id])
         rows = cursor.fetchall()
 
     return [
@@ -316,7 +325,7 @@ def delete_event(request, event_id):
 
 
 # ==============================================================================
-# SCHEDULE (CRUD + ORDEN DE TOPICS Y ARTÍCULOS VÍA SCHEDULE/APPLICATION)
+# SCHEDULE (CRUD + ORDEN DE TOPICS Y ARTÍCULOS VÍA SCHEDULE)
 # ==============================================================================
 
 @require_permission(endpoint="event", action="view")
@@ -600,8 +609,9 @@ def reorder_event_topics(request, event_id):
 def reorder_topic_articles(request, event_id, topic_id):
     """
     PUT/POST /api/v1/event/<event_id>/topic/<topic_id>/reorder-articles
-    Persiste el orden de presentación de los artículos de un tópico en `schedule` + `application`
-    (sin modificar la tabla `article`, siguiendo el MER oficial).
+    Persiste el orden de presentación de los artículos de un tópico directamente en `schedule`
+    (`schedule.application_id` -> `article_id`, ordenado por `schedule_hour`),
+    sin modificar `article` ni depender de `application`.
     Body: { "article_ids": [10, 4, 7] }
     """
     if request.method not in ("PUT", "PATCH", "POST"):
@@ -620,11 +630,8 @@ def reorder_topic_articles(request, event_id, topic_id):
             "data": None,
         }, status=400)
 
-    user_id = request.user.get("user_id") if isinstance(request.user, dict) else None
-
     with transaction.atomic():
         with connection.cursor() as cursor:
-            # Hora base del tópico dentro del evento (si ya tiene franja asignada)
             cursor.execute(
                 """
                 SELECT MIN(schedule_hour)
@@ -637,8 +644,8 @@ def reorder_topic_articles(request, event_id, topic_id):
             base_hour = row_base[0] if row_base and row_base[0] else time(8, 0)
             base_dt = datetime.combine(datetime.today().date(), base_hour)
 
-            # Limpiamos slots previos vinculados a aplicaciones de artículos de este tópico en este evento
-            # (manteniendo intacta la franja cabecera del tópico con application_id IS NULL)
+            # Eliminamos únicamente los slots de artículos previos de ese tópico en el evento
+            # (preservando la franja cabecera del tópico donde application_id IS NULL)
             cursor.execute(
                 """
                 DELETE FROM schedule
@@ -652,7 +659,6 @@ def reorder_topic_articles(request, event_id, topic_id):
             for idx, raw_art_id in enumerate(article_ids):
                 art_id = int(raw_art_id)
 
-                # Verificar que el artículo exista y pertenezca al tópico
                 cursor.execute(
                     """
                     SELECT article_id
@@ -668,48 +674,13 @@ def reorder_topic_articles(request, event_id, topic_id):
                 if not cursor.fetchone():
                     continue
 
-                # Buscar o crear su postulación oficial en `application`
-                cursor.execute(
-                    """
-                    SELECT application_id
-                    FROM application
-                    WHERE article_id = %s
-                      AND event_id = %s
-                      AND application_delete = FALSE
-                    ORDER BY application_id ASC
-                    LIMIT 1
-                    """,
-                    [art_id, event.event_id],
-                )
-                app_row = cursor.fetchone()
-                if app_row:
-                    application_id = app_row[0]
-                else:
-                    cursor.execute(
-                        """
-                        INSERT INTO application (
-                            article_id,
-                            event_id,
-                            application_status,
-                            application_active,
-                            application_delete,
-                            application_created_by,
-                            application_created_at
-                        )
-                        VALUES (%s, %s, 'PENDING', TRUE, FALSE, %s, CURRENT_TIMESTAMP)
-                        RETURNING application_id
-                        """,
-                        [art_id, event.event_id, user_id],
-                    )
-                    application_id = cursor.fetchone()[0]
-
                 slot_hour = (base_dt + timedelta(minutes=idx)).time()
                 cursor.execute(
                     """
                     INSERT INTO schedule (event_id, topic_id, application_id, schedule_hour)
                     VALUES (%s, %s, %s, %s)
                     """,
-                    [event.event_id, topic_id, application_id, slot_hour],
+                    [event.event_id, topic_id, art_id, slot_hour],
                 )
 
     articles = _get_topic_articles_for_event(event.event_id, topic_id)

@@ -7,7 +7,6 @@ from users.models import Profile
 from util.auth_service import require_permission
 from util.uploads.uploads import generate_download_url
 
-# IN_REVIEW es el estado por defecto de una asignación nueva: sigue pendiente para el jurado.
 PENDING_STATUSES = {"PENDING", "IN_REVIEW"}
 ALLOWED_REVIEWER_PROFILES = {"ADMIN", "REVIEWER", "JURADO", "COMMITTEE", "COMITE"}
 
@@ -24,7 +23,6 @@ def _build_monthly_series(month_counts, today):
     cubriendo al menos los últimos 6 meses hasta el mes actual.
     """
     end_ym = (today.year, today.month)
-    # 5 meses atrás + mes actual = 6 meses por defecto
     start_year = today.year
     start_month = today.month - 5
     while start_month <= 0:
@@ -99,7 +97,7 @@ def get_reviewer_dashboard(request):
     """
     GET /api/v1/dashboard/reviewer
     Retorna métricas de evaluación, distribución por tópico, serie mensual y listado
-    de artículos asignados al jurado autenticado.
+    de artículos asignados al jurado autenticado usando el esquema real de Supabase.
     """
     if request.method != "GET":
         return JsonResponse({
@@ -142,7 +140,6 @@ def get_reviewer_dashboard(request):
                 "data": None,
             }, status=400)
         if requested_user_id != target_user_id:
-            # Anti-IDOR: solo un ADMIN puede consultar el dashboard de otro jurado.
             if profile_name != "ADMIN":
                 return JsonResponse({
                     "success": False,
@@ -166,7 +163,7 @@ def get_reviewer_dashboard(request):
             a.article_subject,
             a.article_description,
             a.article_date,
-            a.article_status,
+            COALESCE(NULLIF(TRIM(ar.status), ''), 'PENDING') AS article_status,
             t.topic_id,
             COALESCE(t.topic_subject, 'Sin tópico') AS topic_subject,
             TRIM(CONCAT(COALESCE(u.user_name, ''), ' ', COALESCE(u.user_lastname, ''))) AS author_name,

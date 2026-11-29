@@ -2,7 +2,6 @@ import json
 from django.http import JsonResponse
 from django.utils import timezone
 from django.db import connection
-from django.db.models import Max
 from util.utilDB import queryDB
 from util.auth_service import require_permission
 from util.uploads.uploads import delete_file, generate_download_url
@@ -406,7 +405,6 @@ def create_article(request):
         }, status=400)
 
     created_by_id = request.user.get("user_id")
-    next_order = (Article.objects.aggregate(max_order=Max("article_order"))["max_order"] or 0) + 1
 
     article = Article.objects.create(
         article_subject=subject,
@@ -414,7 +412,6 @@ def create_article(request):
         topic_id_id=topic_id,
         article=content,
         article_date=data.get("article_date") or data.get("published_at"),
-        article_order=next_order,
         article_created_by_id=created_by_id,
     )
 
