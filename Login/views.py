@@ -75,6 +75,7 @@ def _getUser(email):
     except User.DoesNotExist:
         return None
 
+
 @require_captcha
 def login(request):
     """
@@ -289,6 +290,7 @@ def refresh_token(request):
     }, status=200)
 
 
+@require_captcha
 def forgot_password(request):
     """
     POST /api/v1/auth/password/forgot
