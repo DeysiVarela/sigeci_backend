@@ -5,7 +5,7 @@ from util.utilDB import queryDB
 from util.auth_service import require_permission
 from util.uploads.uploads import delete_file, generate_download_url
 
-from .models import Article, ArticleAttached
+from .models import Article, ArticleAttached, Topic
 
 
 def _parse_body(request):
@@ -43,6 +43,177 @@ def article_detail_dispatch(request, article_id):
         "message": "Método no permitido.",
         "data": None,
     }, status=405)
+
+
+@require_permission(endpoint="topic", action="view")
+def list_topics(request):
+    """Listar temas no eliminados (por defecto activos; si ?all=true incluye inactivos)."""
+    if request.method != "GET":
+        return JsonResponse({"success": False, "message": "Método no permitido."}, status=405)
+
+    include_inactive = str(request.GET.get("all", "")).lower() == "true"
+    filters = {"topic_delete": False}
+    if not include_inactive:
+        filters["topic_active"] = True
+
+    topics = Topic.objects.filter(**filters).order_by("topic_id")
+    return JsonResponse({
+        "success": True,
+        "message": "Temas obtenidos con éxito.",
+        "data": [t.to_dict() for t in topics]
+    }, status=200)
+
+
+@require_permission(endpoint="topic", action="create")
+def create_topic(request):
+    """Crear un nuevo tema / línea temática."""
+    if request.method != "POST":
+        return JsonResponse({"success": False, "message": "Método no permitido."}, status=405)
+
+    data = _parse_body(request)
+    if not data and request.POST:
+        data = request.POST.dict()
+
+    topic_subject = (data.get("topic_subject") or "").strip()
+    topic_description = (data.get("topic_description") or "").strip()
+
+    if not topic_subject:
+        return JsonResponse({
+            "success": False,
+            "message": "El campo 'topic_subject' es obligatorio.",
+        }, status=400)
+
+    if len(topic_subject) > 150:
+        return JsonResponse({
+            "success": False,
+            "message": "El campo 'topic_subject' no puede superar los 150 caracteres.",
+        }, status=400)
+
+    if Topic.objects.filter(topic_subject__iexact=topic_subject, topic_delete=False).exists():
+        return JsonResponse({
+            "success": False,
+            "message": "Ya existe un tema registrado con ese nombre.",
+        }, status=400)
+
+    actor_id = request.user.get("user_id")
+    topic = Topic.objects.create(
+        topic_subject=topic_subject,
+        topic_description=topic_description or None,
+        topic_active=True,
+        topic_delete=False,
+        topic_created_by_id=actor_id,
+    )
+
+    return JsonResponse({
+        "success": True,
+        "message": "Tema creado con éxito.",
+        "data": topic.to_dict(),
+    }, status=201)
+
+
+@require_permission(endpoint="topic", action="view")
+def detail_topic(request, topic_id):
+    """Consultar detalle, actualizar o eliminar un tema según el método HTTP."""
+    if request.method in ("PUT", "PATCH"):
+        return update_topic(request, topic_id)
+    if request.method == "DELETE":
+        return delete_topic(request, topic_id)
+    if request.method != "GET":
+        return JsonResponse({"success": False, "message": "Método no permitido."}, status=405)
+
+    topic = Topic.objects.filter(pk=topic_id, topic_delete=False).first()
+    if not topic:
+        return JsonResponse({"success": False, "message": "Tema no encontrado."}, status=404)
+
+    return JsonResponse({
+        "success": True,
+        "message": "Tema obtenido con éxito.",
+        "data": topic.to_dict(),
+    }, status=200)
+
+
+@require_permission(endpoint="topic", action="update")
+def update_topic(request, topic_id):
+    """Actualizar un tema existente."""
+    if request.method not in ("PUT", "PATCH", "POST"):
+        return JsonResponse({"success": False, "message": "Método no permitido."}, status=405)
+
+    topic = Topic.objects.filter(pk=topic_id, topic_delete=False).first()
+    if not topic:
+        return JsonResponse({"success": False, "message": "Tema no encontrado."}, status=404)
+
+    data = _parse_body(request)
+    if not data and request.POST:
+        data = request.POST.dict()
+
+    if "topic_subject" in data:
+        topic_subject = (data.get("topic_subject") or "").strip()
+        if not topic_subject:
+            return JsonResponse({
+                "success": False,
+                "message": "El campo 'topic_subject' es obligatorio.",
+            }, status=400)
+        if len(topic_subject) > 150:
+            return JsonResponse({
+                "success": False,
+                "message": "El campo 'topic_subject' no puede superar los 150 caracteres.",
+            }, status=400)
+        if Topic.objects.filter(topic_subject__iexact=topic_subject, topic_delete=False).exclude(pk=topic.topic_id).exists():
+            return JsonResponse({
+                "success": False,
+                "message": "Ya existe un tema registrado con ese nombre.",
+            }, status=400)
+        topic.topic_subject = topic_subject
+
+    if "topic_description" in data:
+        desc = (data.get("topic_description") or "").strip()
+        topic.topic_description = desc or None
+
+    if "topic_active" in data:
+        topic.topic_active = bool(data.get("topic_active"))
+
+    actor_id = request.user.get("user_id")
+    if actor_id:
+        topic.topic_updated_by_id = actor_id
+    topic.topic_updated_at = timezone.now()
+    topic.save()
+
+    return JsonResponse({
+        "success": True,
+        "message": "Tema actualizado con éxito.",
+        "data": topic.to_dict(),
+    }, status=200)
+
+
+@require_permission(endpoint="topic", action="delete")
+def delete_topic(request, topic_id):
+    """Borrado lógico de un tema."""
+    if request.method not in ("DELETE", "POST"):
+        return JsonResponse({"success": False, "message": "Método no permitido."}, status=405)
+
+    topic = Topic.objects.filter(pk=topic_id, topic_delete=False).first()
+    if not topic:
+        return JsonResponse({"success": False, "message": "Tema no encontrado."}, status=404)
+
+    if Article.objects.filter(topic_id=topic, article_delete=False).exists():
+        return JsonResponse({
+            "success": False,
+            "message": "No se puede eliminar el tema porque tiene artículos asociados.",
+        }, status=400)
+
+    actor_id = request.user.get("user_id")
+    topic.topic_delete = True
+    topic.topic_active = False
+    if actor_id:
+        topic.topic_updated_by_id = actor_id
+    topic.topic_updated_at = timezone.now()
+    topic.save(update_fields=["topic_delete", "topic_active", "topic_updated_by", "topic_updated_at"])
+
+    return JsonResponse({
+        "success": True,
+        "message": "Tema eliminado con éxito.",
+        "data": None,
+    }, status=200)
 
 
 @require_permission(endpoint="article", action="view")
