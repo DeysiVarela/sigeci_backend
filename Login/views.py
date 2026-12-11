@@ -5,6 +5,8 @@ import math
 import secrets
 import time
 import uuid
+import re
+from django.core.validators import validate_email
 from datetime import timedelta
 
 from django.conf import settings
@@ -35,6 +37,11 @@ INVALID_PIN = {"detail": "PIN inválido, vencido o ya utilizado."}
 FORGOT_GENERIC = {
     "detail": "Si el correo corresponde a una cuenta activa, recibirás un PIN para restablecer tu contraseña."
 }
+
+NAME_PATTERN = re.compile(
+    r"^[^\W\d_]+(?:[ '-][^\W\d_]+)*$",
+    re.UNICODE
+)
 
 
 def _parse_body(request):
@@ -136,8 +143,8 @@ def register(request):
         return JsonResponse({"message": "Método no permitido.", "success": False}, status=405)
 
     data = _parse_body(request)
-    name = (data.get("name") or "").strip()
-    lastname = (data.get("lastname") or "").strip()
+    name = " ".join((data.get("name") or "").split())
+    lastname = " ".join((data.get("lastname") or "").split())
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
 
@@ -145,6 +152,32 @@ def register(request):
         return JsonResponse({
             "success": False,
             "message": "Todos los campos son obligatorios.",
+        }, status=400)
+
+    if len(name) > 60 or len(lastname) > 60:
+        return JsonResponse({
+            "success": False,
+            "message": "Los nombres y apellidos no pueden superar los 60 caracteres.",
+        }, status=400)
+
+    if not NAME_PATTERN.fullmatch(name) or not NAME_PATTERN.fullmatch(lastname):
+        return JsonResponse({
+            "success": False,
+            "message": "Los nombres y apellidos solo pueden contener letras, espacios, apóstrofos y guiones.",
+        }, status=400)
+
+    if len(email) > 120:
+        return JsonResponse({
+            "success": False,
+            "message": "El correo electrónico no puede superar los 120 caracteres.",
+        }, status=400)
+
+    try:
+        validate_email(email)
+    except DjangoValidationError:
+        return JsonResponse({
+            "success": False,
+            "message": "Ingresa un correo electrónico válido.",
         }, status=400)
 
     try:
