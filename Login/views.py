@@ -143,6 +143,22 @@ def register(request):
         return JsonResponse({"message": "Método no permitido.", "success": False}, status=405)
 
     data = _parse_body(request)
+
+    if not isinstance(data, dict):
+        return JsonResponse({
+            "success": False,
+            "message": "El formato de la solicitud no es válido.",
+        }, status=400)
+
+    if any(key in data for key in (
+        "profile", "profile_id", "profile_name",
+        "role", "role_id", "rol", "perfil", "user_role"
+    )):
+        return JsonResponse({
+            "success": False,
+            "message": "El perfil se asigna automáticamente al crear la cuenta.",
+        }, status=400)
+
     name = " ".join((data.get("name") or "").split())
     lastname = " ".join((data.get("lastname") or "").split())
     email = (data.get("email") or "").strip().lower()
