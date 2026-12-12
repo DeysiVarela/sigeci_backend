@@ -216,7 +216,7 @@ CORS_ALLOWED_ORIGINS = os.getenv('CORS_ALLOWED_ORIGINS', 'http://localhost:5173,
 CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOW_HEADERS = [
     *default_headers,
-    "profile"
+    "profile",
 ]
 
 # reCAPTCHA: la clave (RECAPTCHA_SECRET_KEY) la lee auth_api del entorno. El CAPTCHA es

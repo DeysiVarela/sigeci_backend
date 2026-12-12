@@ -31,13 +31,10 @@ def require_captcha(func):
 
         try:
             body = json.loads(request.body.decode("utf-8")) if request.body else {}
-            token = body.get("captchaToken")
-        except (ValueError, TypeError):
-            return JsonResponse({
-                "success": False,
-                "message": "Petición con formato inválido.",
-                "internMessage": "JSON body parse error.",
-            }, status=400)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            body = {}
+
+        token = body.get("captchaToken") if isinstance(body, dict) else None
 
         if not verify_captcha(token):
             return JsonResponse({
