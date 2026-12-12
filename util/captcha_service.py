@@ -29,7 +29,12 @@ def require_captcha(func):
         if request.method == "OPTIONS":
             return func(request, *args, **kwargs)
 
-        token = request.headers.get("X-Captcha-Token")
+        try:
+            body = json.loads(request.body.decode("utf-8")) if request.body else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            body = {}
+
+        token = body.get("captchaToken") if isinstance(body, dict) else None
 
         if not verify_captcha(token):
             return JsonResponse({
