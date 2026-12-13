@@ -10,6 +10,8 @@ from .views import (
     create_article,
     update_article,
     delete_article,
+    assign_article_reviewers,
+    submit_article_review,
 )
 
 urlpatterns = [
@@ -24,4 +26,14 @@ urlpatterns = [
     re_path(r"^article/(?P<article_id>\d+)/?$", article_detail_dispatch, name="article-detail"),
     re_path(r"^article/(?P<article_id>\d+)/update/?$", update_article, name="article-update"),
     re_path(r"^article/(?P<article_id>\d+)/delete/?$", delete_article, name="article-delete"),
+    re_path(
+        r"^article/(?P<article_id>\d+)/reviewers/assign/?$",
+        assign_article_reviewers,
+        name="article-reviewers-assign",
+    ),
+    re_path(
+        r"^article/reviewer/(?P<reviewer_id>\d+)/review/?$",
+        submit_article_review,
+        name="article-review-submit",
+    ),
 ]
