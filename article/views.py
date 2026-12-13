@@ -1,12 +1,12 @@
 import json
 from django.http import JsonResponse
 from django.utils import timezone
-from django.db import connection
+from django.db import connection, transaction
 from util.utilDB import queryDB
 from util.auth_service import require_permission
 from util.uploads.uploads import delete_file, generate_download_url
 
-from .models import Article, ArticleAttached, Topic
+from .models import Article, ArticleAttached, ArticleReviewer, Topic
 
 
 def _parse_body(request):
@@ -420,6 +420,7 @@ def create_article(request):
         ArticleAttached.objects.create(
             article=article,
             article_attached_url=attached_url,
+            article_attached_version="1.0",
             article_attached_created_by_id=created_by_id,
         )
 
@@ -474,28 +475,82 @@ def update_article(request, article_id):
     article.article_updated_at = timezone.now()
 
     attached_url = data.get("article_attached_url")
+
+
     if attached_url:
-        existing_attachments = article.attachments.filter(
+        latest_att = article.attachments.filter(
             article_attached_active=True,
             article_attached_delete=False,
-        )
-        for att in existing_attachments:
-            if att.article_attached_url and att.article_attached_url != attached_url:
-                delete_file(att.article_attached_url)
+        ).order_by("-article_attached_id").first()
 
-        latest_att = existing_attachments.first()
-        if latest_att:
-            latest_att.article_attached_url = attached_url
-            if updated_by_id:
-                latest_att.article_attached_updated_by_id = updated_by_id
-            latest_att.article_attached_updated_at = timezone.now()
-            latest_att.save()
+        if not latest_att:
+            next_version = "1.0"
+
+        elif latest_att.article_attached_version == "1.0":
+            next_version = "2.0"
+
+        elif latest_att.article_attached_version == "2.0":
+            next_version = "3.0"
+
         else:
-            ArticleAttached.objects.create(
-                article=article,
-                article_attached_url=attached_url,
-                article_attached_created_by_id=updated_by_id,
-            )
+            return JsonResponse({
+                "success": False,
+                "message": "El artículo ya tiene registrada su versión final para publicación.",
+                "data": None,
+            }, status=409)
+
+        # Validar que la postulación pueda avanzar a la siguiente etapa.
+        if next_version in ("2.0", "3.0"):
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT application_status
+                    FROM application
+                    WHERE article_id = %s
+                      AND application_delete = FALSE
+                    """,
+                    [article_id]
+                )
+                application_statuses = {
+                    row[0] for row in cursor.fetchall()
+                }
+
+            if not application_statuses:
+                return JsonResponse({
+                    "success": False,
+                    "message": "No existe una postulación activa para este artículo.",
+                    "data": None,
+                }, status=404)
+
+            if next_version == "2.0" and "ACEPTADO" not in application_statuses:
+                return JsonResponse({
+                    "success": False,
+                    "message": "El artículo debe estar aceptado antes de registrar la versión para presentación.",
+                    "data": None,
+                }, status=409)
+
+            if next_version == "3.0":
+                if "CON AVAL PARA PRESENTACIÓN" not in application_statuses:
+                    return JsonResponse({
+                        "success": False,
+                        "message": "El artículo debe tener aval para presentación antes de registrar la versión para publicación.",
+                        "data": None,
+                    }, status=409)
+
+                if not article.article_copyright_url or not article.article_copyright_url.strip():
+                    return JsonResponse({
+                        "success": False,
+                        "message": "Debe adjuntar el documento de cesión de copyright.",
+                        "data": None,
+                    }, status=400)
+
+        ArticleAttached.objects.create(
+            article=article,
+            article_attached_url=attached_url,
+            article_attached_version=next_version,
+            article_attached_created_by_id=updated_by_id,
+        )
+
 
     article.save()
     return JsonResponse({
@@ -534,4 +589,324 @@ def delete_article(request, article_id):
         "success": True,
         "message": "Artículo eliminado exitosamente.",
         "data": None,
+    }, status=200)
+
+
+@require_permission(endpoint="article", action="view")
+def assign_article_reviewers(request, article_id):
+    """
+    Asigna los tres revisores iniciales o replica los revisores originales
+    en las etapas de presentación y publicación.
+    """
+    if request.method != "POST":
+        return JsonResponse({
+            "success": False,
+            "message": "Método no permitido.",
+            "data": None,
+        }, status=405)
+
+    # Solo el administrador puede asignar revisores.
+    if str(request.user.get("profile_id")) != "1":
+        return JsonResponse({
+            "success": False,
+            "message": "Solo el administrador puede asignar revisores.",
+            "data": None,
+        }, status=403)
+
+    data = _parse_body(request)
+    attached_id = data.get("article_attached_id")
+    actor_id = request.user.get("user_id")
+
+    if not attached_id:
+        return JsonResponse({
+            "success": False,
+            "message": "El campo article_attached_id es obligatorio.",
+            "data": None,
+        }, status=400)
+
+    attached = ArticleAttached.objects.filter(
+        article_attached_id=attached_id,
+        article_id=article_id,
+        article_attached_active=True,
+        article_attached_delete=False,
+    ).first()
+
+    if not attached:
+        return JsonResponse({
+            "success": False,
+            "message": "Versión del artículo no encontrada.",
+            "data": None,
+        }, status=404)
+
+    try:
+        with transaction.atomic():
+
+            # Obtener revisores originales.
+            initial_attachment = ArticleAttached.objects.filter(
+                article_id=article_id,
+                article_attached_version="1.0",
+                article_attached_active=True,
+                article_attached_delete=False,
+            ).order_by("article_attached_id").first()
+
+            if attached.article_attached_version == "1.0":
+
+                existing_assignments = ArticleReviewer.objects.filter(
+                    article_id=article_id,
+                    article_attached=attached,
+                    article_reviewer_active=True,
+                    article_reviewer_delete=False,
+                ).exists()
+
+                if existing_assignments:
+                    return JsonResponse({
+                        "success": False,
+                        "message": "La evaluación inicial ya tiene una asignación.",
+                        "data": None,
+                    }, status=409)
+
+                reviewer_ids = data.get("reviewer_ids")
+
+                if not isinstance(reviewer_ids, list):
+                    return JsonResponse({
+                        "success": False,
+                        "message": "Debe enviar una lista reviewer_ids.",
+                        "data": None,
+                    }, status=400)
+
+                try:
+                    reviewer_ids = [int(uid) for uid in reviewer_ids]
+                except (TypeError, ValueError):
+                    return JsonResponse({
+                        "success": False,
+                        "message": "Los identificadores de revisores deben ser números.",
+                        "data": None,
+                    }, status=400)
+
+                if len(reviewer_ids) != 3 or len(set(reviewer_ids)) != 3:
+                    return JsonResponse({
+                        "success": False,
+                        "message": "Debe seleccionar exactamente tres revisores diferentes.",
+                        "data": None,
+                    }, status=400)
+
+            else:
+                if not initial_attachment:
+                    return JsonResponse({
+                        "success": False,
+                        "message": "Primero debe existir una asignación inicial.",
+                        "data": None,
+                    }, status=409)
+
+                original_reviewers = ArticleReviewer.objects.filter(
+                    article_id=article_id,
+                    article_attached=initial_attachment,
+                    article_reviewer_active=True,
+                    article_reviewer_delete=False,
+                ).values_list("user_id", flat=True).distinct()
+
+                reviewer_ids = list(original_reviewers)
+
+                if len(reviewer_ids) != 3:
+                    return JsonResponse({
+                        "success": False,
+                        "message": "No se encontraron exactamente tres revisores originales.",
+                        "data": None,
+                    }, status=409)
+
+                # Validar la secuencia de las etapas.
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT application_status
+                        FROM application
+                        WHERE article_id = %s
+                            AND application_delete = FALSE
+                        """,
+                        [article_id]
+                    )
+                    application_status = cursor.fetchall()
+
+                    if not application_status:
+                        return JsonResponse({
+                            "success": False,
+                            "message": "No existe una postulación para este artículo.",
+                            "data": None,
+                        }, status=404)
+
+                    statuses = {row[0] for row in application_status}
+
+                if attached.article_attached_version == "2.0":
+                    if "ACEPTADO" not in statuses:
+                        return JsonResponse({
+                            "success": False,
+                            "message": "El artículo debe estar aceptado antes de asignar la revisión de presentación.",
+                            "data": None,
+                        }, status=409)
+
+                elif attached.article_attached_version == "3.0":
+                    if "CON AVAL PARA PRESENTACIÓN" not in statuses:
+                        return JsonResponse({
+                            "success": False,
+                            "message": "El artículo debe tener aval para presentación antes de la revisión de publicación.",
+                            "data": None,
+                        }, status=409)
+
+                    article = Article.objects.get(pk=article_id)
+
+                    if not article.article_copyright_url:
+                        return JsonResponse({
+                            "success": False,
+                            "message": "Debe adjuntar el documento de cesión de copyright.",
+                            "data": None,
+                        }, status=400)
+
+            # Verificar que todos sean usuarios con perfil Reviewer.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT COUNT(DISTINCT user_id)
+                    FROM users
+                    WHERE user_id = ANY(%s)
+                      AND profile_id = 2
+                      AND user_active = TRUE
+                      AND user_delete = FALSE
+                    """,
+                    [reviewer_ids]
+                )
+                valid_reviewers = cursor.fetchone()[0]
+
+            if valid_reviewers != 3:
+                return JsonResponse({
+                    "success": False,
+                    "message": "Todos los usuarios seleccionados deben ser revisores activos.",
+                    "data": None,
+                }, status=400)
+
+            if ArticleReviewer.objects.filter(
+                article_id=article_id,
+                article_attached=attached,
+                article_reviewer_active=True,
+                article_reviewer_delete=False,
+            ).exists():
+                return JsonResponse({
+                    "success": False,
+                    "message": "Esta versión ya tiene revisores asignados.",
+                    "data": None,
+                }, status=409)
+
+            for reviewer_id in reviewer_ids:
+                ArticleReviewer.objects.create(
+                    article_id=article_id,
+                    article_attached=attached,
+                    user_id=reviewer_id,
+                    status="IN_REVIEW",
+                    article_reviewer_created_by_id=actor_id,
+            )
+
+        return JsonResponse({
+            "success": True,
+            "message": "Revisores asignados correctamente.",
+            "data": {
+                "article_id": article_id,
+                "article_attached_id": attached.article_attached_id,
+                "article_attached_version": attached.article_attached_version,
+                "reviewer_ids": reviewer_ids,
+            },
+        }, status=201)
+
+    except Exception as e:
+        return JsonResponse({
+            "success": False,
+            "message": "No fue posible asignar los revisores.",
+            "data": str(e),
+        }, status=500)
+
+
+@require_permission(endpoint="article", action="view")
+def submit_article_review(request, reviewer_id):
+    """
+    Registra el voto del revisor autenticado sobre su propia asignación.
+    """
+    if request.method != "PATCH":
+        return JsonResponse({
+            "success": False,
+            "message": "Método no permitido.",
+            "data": None,
+        }, status=405)
+
+    if str(request.user.get("profile_id")) != "2":
+        return JsonResponse({
+            "success": False,
+            "message": "Solo los revisores pueden registrar evaluaciones.",
+            "data": None,
+        }, status=403)
+
+    assignment = ArticleReviewer.objects.filter(
+        article_reviewer_id=reviewer_id,
+        user_id=request.user.get("user_id"),
+        article_reviewer_active=True,
+        article_reviewer_delete=False,
+    ).select_related("article_attached").first()
+
+    if not assignment:
+        return JsonResponse({
+            "success": False,
+            "message": "No existe una asignación de revisión para este usuario.",
+            "data": None,
+        }, status=404)
+
+    latest_attachment = ArticleAttached.objects.filter(
+        article_id=assignment.article_id,
+        article_attached_active=True,
+        article_attached_delete=False,
+    ).order_by("-article_attached_id").first()
+
+    if (
+        not latest_attachment
+        or assignment.article_attached_id != latest_attachment.article_attached_id
+    ):
+        return JsonResponse({
+            "success": False,
+            "message": "No se pueden registrar evaluaciones sobre versiones anteriores del artículo.",
+            "data": None,
+        }, status=409)
+
+    data = _parse_body(request)
+    verdict = data.get("status")
+
+    if verdict not in ("APPROVED", "REJECTED"):
+        return JsonResponse({
+            "success": False,
+            "message": "El estado debe ser APPROVED o REJECTED.",
+            "data": None,
+        }, status=400)
+
+    if assignment.status in ("APPROVED", "REJECTED"):
+        return JsonResponse({
+            "success": False,
+            "message": "Esta evaluación ya fue registrada.",
+            "data": None,
+        }, status=409)
+
+    assignment.status = verdict
+    assignment.comment = data.get("comment")
+    assignment.article_reviewer_updated_by_id = request.user.get("user_id")
+    assignment.article_reviewer_updated_at = timezone.now()
+    assignment.save(update_fields=[
+        "status",
+        "comment",
+        "article_reviewer_updated_by",
+        "article_reviewer_updated_at",
+    ])
+
+    return JsonResponse({
+        "success": True,
+        "message": "Evaluación registrada correctamente.",
+        "data": {
+            "article_reviewer_id": assignment.article_reviewer_id,
+            "article_id": assignment.article_id,
+            "article_attached_id": assignment.article_attached_id,
+            "status": assignment.status,
+        },
     }, status=200)
