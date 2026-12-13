@@ -420,7 +420,14 @@ BEGIN
         SET application_status = v_next_status,
             application_updated_at = CURRENT_TIMESTAMP
         WHERE article_id = NEW.article_id
-          AND application_delete = FALSE;
+          AND application_delete = FALSE
+          AND NOT (
+              v_stage = '1.0'
+              AND application_status IN (
+                  'CON AVAL PARA PRESENTACIÓN',
+                  'CON AVAL PARA PUBLICACIÓN'
+              )
+          );
     END IF;
 
     RETURN NEW;

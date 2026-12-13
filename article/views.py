@@ -856,6 +856,22 @@ def submit_article_review(request, reviewer_id):
             "data": None,
         }, status=404)
 
+    latest_attachment = ArticleAttached.objects.filter(
+        article_id=assignment.article_id,
+        article_attached_active=True,
+        article_attached_delete=False,
+    ).order_by("-article_attached_id").first()
+
+    if (
+        not latest_attachment
+        or assignment.article_attached_id != latest_attachment.article_attached_id
+    ):
+        return JsonResponse({
+            "success": False,
+            "message": "No se pueden registrar evaluaciones sobre versiones anteriores del artículo.",
+            "data": None,
+        }, status=409)
+
     data = _parse_body(request)
     verdict = data.get("status")
 
