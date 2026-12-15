@@ -6,6 +6,7 @@ from django.views.decorators.csrf import csrf_exempt
 from users.models import Profile
 from util.auth_service import require_permission
 from util.uploads.uploads import generate_download_url
+from util.utilDB import queryDB
 
 PENDING_STATUSES = {"PENDING", "IN_REVIEW"}
 ALLOWED_REVIEWER_PROFILES = {"ADMIN", "REVIEWER", "JURADO", "COMMITTEE", "COMITE"}
@@ -332,5 +333,110 @@ def get_reviewer_dashboard(request):
             "by_topic": list(topic_map.values()),
             "by_month": by_month,
             "assignments": assignments,
+        },
+    }, status=200)
+
+
+@require_permission(endpoint="home", action="view")
+def get_author_dashboard(request):
+    """
+    GET /api/v1/dashboard/author
+    Retorna las métricas del autor autenticado.
+    """
+    if request.method != "GET":
+        return JsonResponse({
+            "success": False,
+            "message": "Método no permitido.",
+            "data": None,
+        }, status=405)
+
+    auth_user = request.user if isinstance(request.user, dict) else {}
+    user_id = auth_user.get("user_id")
+
+    if not user_id:
+        return JsonResponse({
+            "success": False,
+            "message": "No se pudo determinar el autor autenticado.",
+            "data": None,
+        }, status=401)
+
+    if str(auth_user.get("profile_id")) != "3":
+        return JsonResponse({
+            "success": False,
+            "message": "No tienes permiso para acceder al panel de autor.",
+            "data": None,
+        }, status=403)
+
+    summary = queryDB("""
+        SELECT
+            COUNT(DISTINCT app.application_id) AS total_applications,
+            COUNT(DISTINCT CASE
+                WHEN app.application_status = 'CON AVAL PARA PUBLICACIÓN'
+                THEN a.article_id
+            END) AS published_articles
+        FROM article a
+        LEFT JOIN application app
+            ON app.article_id = a.article_id
+           AND app.application_active = TRUE
+           AND app.application_delete = FALSE
+        WHERE a.article_created_by = %s
+          AND a.article_active = TRUE
+          AND a.article_delete = FALSE
+    """, [user_id])
+
+    monthly = queryDB("""
+        SELECT
+            TO_CHAR(
+                DATE_TRUNC('month', app.application_created_at),
+                'YYYY-MM'
+            ) AS month,
+            COUNT(DISTINCT app.application_id)::INTEGER AS total
+        FROM application app
+        INNER JOIN article a
+            ON a.article_id = app.article_id
+        WHERE a.article_created_by = %s
+            AND a.article_active = TRUE
+            AND a.article_delete = FALSE
+            AND app.application_active = TRUE
+            AND app.application_delete = FALSE
+        GROUP BY DATE_TRUNC('month', app.application_created_at)
+        ORDER BY DATE_TRUNC('month', app.application_created_at)
+    """, [user_id])
+
+
+    by_topic = queryDB("""
+        SELECT
+            t.topic_id,
+            t.topic_subject,
+            COUNT(DISTINCT a.article_id)::INTEGER AS total_articles
+        FROM article a
+        INNER JOIN topic t
+            ON t.topic_id = a.topic_id
+        WHERE a.article_created_by = %s
+            AND a.article_active = TRUE
+            AND a.article_delete = FALSE
+            AND t.topic_active = TRUE
+            AND t.topic_delete = FALSE
+        GROUP BY t.topic_id, t.topic_subject
+        ORDER BY total_articles DESC, t.topic_subject ASC
+    """, [user_id])
+
+
+    metrics = summary[0] if summary else {
+        "total_applications": 0,
+        "published_articles": 0,
+    }
+
+    metrics["total_applications"] = int(metrics["total_applications"] or 0)
+    metrics["published_articles"] = int(metrics["published_articles"] or 0)
+
+    return JsonResponse({
+        "success": True,
+        "message": "Dashboard del autor obtenido con éxito.",
+        "data": {
+            "author_id": user_id,
+            "summary": metrics,
+            "by_month": monthly,
+            "by_topic": by_topic,
         },
     }, status=200)
