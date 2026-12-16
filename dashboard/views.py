@@ -366,14 +366,40 @@ def get_author_dashboard(request):
             "message": "No tienes permiso para acceder al panel de autor.",
             "data": None,
         }, status=403)
-
     summary = queryDB("""
         SELECT
-            COUNT(DISTINCT app.application_id) AS total_applications,
+            COUNT(DISTINCT app.application_id)::INTEGER AS total_applications,
+
             COUNT(DISTINCT CASE
                 WHEN app.application_status = 'CON AVAL PARA PUBLICACIÓN'
                 THEN a.article_id
-            END) AS published_articles
+            END)::INTEGER AS published_articles,
+
+            COUNT(DISTINCT CASE
+                WHEN app.application_status IN (
+                    'ACEPTADO',
+                    'CON AVAL PARA PRESENTACIÓN',
+                    'CON AVAL PARA PUBLICACIÓN'
+                )
+                THEN a.article_id
+            END)::INTEGER AS approved_articles,
+
+            COUNT(DISTINCT CASE
+                WHEN app.application_status = 'RECHAZADO'
+                THEN a.article_id
+            END)::INTEGER AS rejected_articles,
+
+            COUNT(DISTINCT CASE
+                WHEN EXISTS (
+                    SELECT 1
+                    FROM article_reviewer ar
+                    WHERE ar.article_id = a.article_id
+                      AND ar.article_reviewer_active = TRUE
+                      AND ar.article_reviewer_delete = FALSE
+                )
+                THEN a.article_id
+            END)::INTEGER AS assigned_articles
+
         FROM article a
         LEFT JOIN application app
             ON app.article_id = a.article_id
@@ -402,33 +428,39 @@ def get_author_dashboard(request):
         GROUP BY DATE_TRUNC('month', app.application_created_at)
         ORDER BY DATE_TRUNC('month', app.application_created_at)
     """, [user_id])
-
-
     by_topic = queryDB("""
         SELECT
             t.topic_id,
             t.topic_subject,
-            COUNT(DISTINCT a.article_id)::INTEGER AS total_articles
+            COUNT(DISTINCT app.application_id)::INTEGER AS total_applications
         FROM article a
+        INNER JOIN application app
+            ON app.article_id = a.article_id
+           AND app.application_active = TRUE
+           AND app.application_delete = FALSE
         INNER JOIN topic t
             ON t.topic_id = a.topic_id
         WHERE a.article_created_by = %s
-            AND a.article_active = TRUE
-            AND a.article_delete = FALSE
-            AND t.topic_active = TRUE
-            AND t.topic_delete = FALSE
+          AND a.article_active = TRUE
+          AND a.article_delete = FALSE
+          AND t.topic_active = TRUE
+          AND t.topic_delete = FALSE
         GROUP BY t.topic_id, t.topic_subject
-        ORDER BY total_articles DESC, t.topic_subject ASC
+        ORDER BY total_applications DESC, t.topic_subject ASC
     """, [user_id])
-
-
     metrics = summary[0] if summary else {
         "total_applications": 0,
         "published_articles": 0,
+        "approved_articles": 0,
+        "rejected_articles": 0,
+        "assigned_articles": 0,
     }
 
     metrics["total_applications"] = int(metrics["total_applications"] or 0)
     metrics["published_articles"] = int(metrics["published_articles"] or 0)
+    metrics["approved_articles"] = int(metrics["approved_articles"] or 0)
+    metrics["rejected_articles"] = int(metrics["rejected_articles"] or 0)
+    metrics["assigned_articles"] = int(metrics["assigned_articles"] or 0)
 
     return JsonResponse({
         "success": True,
