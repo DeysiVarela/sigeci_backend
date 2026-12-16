@@ -349,7 +349,7 @@ def get_author_dashboard(request):
             "message": "Método no permitido.",
             "data": None,
         }, status=405)
-
+    
     auth_user = request.user if isinstance(request.user, dict) else {}
     user_id = auth_user.get("user_id")
 
@@ -437,6 +437,136 @@ def get_author_dashboard(request):
             "author_id": user_id,
             "summary": metrics,
             "by_month": monthly,
+            "by_topic": by_topic,
+        },
+    }, status=200)
+
+
+
+@require_permission(endpoint="home", action="view")
+def get_admin_dashboard(request):
+    """
+    GET /api/v1/dashboard/admin
+    Retorna las métricas generales para el Dashboard del administrador.
+    """
+    if request.method != "GET":
+        return JsonResponse({
+            "success": False,
+            "message": "Método no permitido.",
+            "data": None,
+        }, status=405)
+
+    auth_user = request.user if isinstance(request.user, dict) else {}
+    user_id = auth_user.get("user_id")
+
+    if not user_id:
+        return JsonResponse({
+            "success": False,
+            "message": "No se pudo determinar el administrador autenticado.",
+            "data": None,
+        }, status=401)
+
+    if str(auth_user.get("profile_id")) != "1":
+        return JsonResponse({
+            "success": False,
+            "message": "No tienes permiso para acceder al panel de administrador.",
+            "data": None,
+        }, status=403)
+
+    summary = queryDB("""
+        SELECT
+            (
+                SELECT COUNT(*)::INTEGER
+                FROM article
+                WHERE article_active = TRUE
+                  AND article_delete = FALSE
+            ) AS total_articles,
+
+            (
+                SELECT COUNT(DISTINCT a.article_id)::INTEGER
+                FROM article a
+                INNER JOIN application app
+                    ON app.article_id = a.article_id
+                WHERE a.article_active = TRUE
+                  AND a.article_delete = FALSE
+                  AND app.application_active = TRUE
+                  AND app.application_delete = FALSE
+                  AND app.application_status IN (
+                      'ACEPTADO',
+                      'CON AVAL PARA PRESENTACIÓN',
+                      'CON AVAL PARA PUBLICACIÓN'
+                  )
+            ) AS approved_articles,
+
+            (
+                SELECT COUNT(DISTINCT a.article_id)::INTEGER
+                FROM article a
+                INNER JOIN application app
+                    ON app.article_id = a.article_id
+                WHERE a.article_active = TRUE
+                  AND a.article_delete = FALSE
+                  AND app.application_active = TRUE
+                  AND app.application_delete = FALSE
+                  AND app.application_status = 'RECHAZADO'
+            ) AS rejected_articles,
+
+                        (
+                SELECT COUNT(DISTINCT u.user_id)::INTEGER
+                FROM users u
+                INNER JOIN user_profiles up
+                    ON up.user_id = u.user_id
+                WHERE up.profile_id = 3
+                  AND u.user_active = TRUE
+                  AND u.user_delete = FALSE
+            ) AS total_authors,
+
+            (
+                SELECT COUNT(DISTINCT u.user_id)::INTEGER
+                FROM users u
+                INNER JOIN user_profiles up
+                    ON up.user_id = u.user_id
+                WHERE up.profile_id = 2
+                  AND u.user_active = TRUE
+                  AND u.user_delete = FALSE
+            ) AS total_reviewers
+    """)
+
+    by_topic = queryDB("""
+        SELECT
+            t.topic_id,
+            t.topic_subject,
+            COUNT(a.article_id)::INTEGER AS total_articles
+        FROM topic t
+        LEFT JOIN article a
+            ON a.topic_id = t.topic_id
+           AND a.article_active = TRUE
+           AND a.article_delete = FALSE
+        WHERE t.topic_active = TRUE
+          AND t.topic_delete = FALSE
+        GROUP BY t.topic_id, t.topic_subject
+        ORDER BY total_articles DESC, t.topic_subject ASC
+    """)
+
+
+    metrics = summary[0] if summary else {
+        "total_articles": 0,
+        "approved_articles": 0,
+        "rejected_articles": 0,
+        "total_authors": 0,
+        "total_reviewers": 0,
+    }
+
+    metrics["total_articles"] = int(metrics["total_articles"] or 0)
+    metrics["approved_articles"] = int(metrics["approved_articles"] or 0)
+    metrics["rejected_articles"] = int(metrics["rejected_articles"] or 0)
+    metrics["total_authors"] = int(metrics["total_authors"] or 0)
+    metrics["total_reviewers"] = int(metrics["total_reviewers"] or 0)
+
+    return JsonResponse({
+        "success": True,
+        "message": "Dashboard del administrador obtenido con éxito.",
+        "data": {
+            "summary": metrics,
             "by_topic": by_topic,
         },
     }, status=200)
