@@ -123,6 +123,67 @@ class Article(models.Model):
             "article_attached_url": generate_download_url(latest_attachment.article_attached_url) if latest_attachment else None,
             "article_attached_version": latest_attachment.article_attached_version if latest_attachment else None,
             "attachments": [att.to_dict() for att in attachments_qs],
+            "coauthors": [
+                coauthor.to_dict()
+                for coauthor in self.coauthors.filter(
+                    coauthor_active=True,
+                    coauthor_delete=False,
+                ).order_by("coauthor_id")
+            ],
+        }
+
+
+class Coauthor(models.Model):
+    """Coautores de un artículo. La tabla se crea con deploy/schema.sql (no con migraciones)."""
+
+    coauthor_id = models.AutoField(primary_key=True)
+    article = models.ForeignKey(
+        Article,
+        on_delete=models.CASCADE,
+        db_column="article_id",
+        related_name="coauthors",
+    )
+    coauthor_fullname = models.CharField(max_length=150)
+    coauthor_email = models.CharField(max_length=120)
+    coauthor_collage = models.CharField(max_length=200, blank=True, null=True)
+    coauthor_active = models.BooleanField(default=True)
+    coauthor_delete = models.BooleanField(default=False)
+
+    # Campos de auditoría
+    coauthor_created_by = models.ForeignKey(
+        "users.User",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        db_column="coauthor_created_by",
+        related_name="+",
+    )
+    coauthor_created_at = models.DateTimeField(auto_now_add=True)
+    coauthor_updated_by = models.ForeignKey(
+        "users.User",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        db_column="coauthor_updated_by",
+        related_name="+",
+    )
+    coauthor_updated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "coauthor"
+        managed = False
+        ordering = ["coauthor_id"]
+
+    def __str__(self):
+        return f"{self.coauthor_id}: {self.coauthor_fullname}"
+
+    def to_dict(self):
+        return {
+            "coauthor_id": self.coauthor_id,
+            "article_id": self.article_id,
+            "coauthor_fullname": self.coauthor_fullname,
+            "coauthor_email": self.coauthor_email,
+            "coauthor_collage": self.coauthor_collage,
         }
 
 

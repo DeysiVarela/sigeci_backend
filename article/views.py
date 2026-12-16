@@ -6,7 +6,10 @@ from util.utilDB import queryDB
 from util.auth_service import require_permission
 from util.uploads.uploads import delete_file, generate_download_url
 
-from .models import Article, ArticleAttached, ArticleReviewer, Topic
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+
+from .models import Article, ArticleAttached, ArticleReviewer, Coauthor, Topic
 
 
 def _parse_body(request):
@@ -16,6 +19,124 @@ def _parse_body(request):
         return json.loads(request.body.decode("utf-8"))
     except Exception:
         return {}
+
+
+def _validate_coauthors(raw_coauthors, author_email=None):
+    """Valida la lista `coauthors` recibida al crear o editar un artículo.
+
+    Cada elemento usa los nombres de deploy/schema.sql: coauthor_fullname,
+    coauthor_email, coauthor_collage (opcional) y, al editar, coauthor_id.
+    Devuelve (lista_limpia, mensaje_de_error). Si hay error, la lista es None.
+    """
+    if not isinstance(raw_coauthors, list):
+        return None, "El campo 'coauthors' debe ser una lista."
+
+    clean = []
+    seen_emails = set()
+    seen_ids = set()
+    author_email = (author_email or "").strip().lower()
+
+    for index, item in enumerate(raw_coauthors, start=1):
+        prefix = f"Coautor {index}: "
+        if not isinstance(item, dict):
+            return None, prefix + "formato inválido."
+
+        fullname = str(item.get("coauthor_fullname") or "").strip()
+        email = str(item.get("coauthor_email") or "").strip()
+        collage = str(item.get("coauthor_collage") or "").strip()
+
+        if not fullname:
+            return None, prefix + "el nombre completo es obligatorio."
+        if len(fullname) > 150:
+            return None, prefix + "el nombre completo no puede superar 150 caracteres."
+        if not email:
+            return None, prefix + "el correo es obligatorio."
+        if len(email) > 120:
+            return None, prefix + "el correo no puede superar 120 caracteres."
+        try:
+            validate_email(email)
+        except ValidationError:
+            return None, prefix + "el correo no es válido."
+        if len(collage) > 200:
+            return None, prefix + "la institución no puede superar 200 caracteres."
+
+        email_key = email.lower()
+        if email_key in seen_emails:
+            return None, prefix + "el correo está repetido en la lista de coautores."
+        if author_email and email_key == author_email:
+            return None, prefix + "el correo corresponde al autor principal."
+        seen_emails.add(email_key)
+
+        coauthor_id = item.get("coauthor_id")
+        if coauthor_id is not None:
+            if isinstance(coauthor_id, bool) or not isinstance(coauthor_id, int):
+                return None, prefix + "coauthor_id debe ser un número entero."
+            if coauthor_id in seen_ids:
+                return None, prefix + "coauthor_id está repetido."
+            seen_ids.add(coauthor_id)
+
+        clean.append({
+            "coauthor_id": coauthor_id,
+            "coauthor_fullname": fullname,
+            "coauthor_email": email,
+            "coauthor_collage": collage or None,
+        })
+
+    return clean, None
+
+
+def _user_email(user_id):
+    if not user_id:
+        return None
+    rows = queryDB("select user_email from users where user_id = %s", [user_id])
+    return rows[0]["user_email"] if rows else None
+
+
+def _save_coauthors(article, coauthors, actor_id):
+    """Deja los coautores del artículo igual a la lista recibida.
+
+    - Con coauthor_id existente en este artículo: se actualiza.
+    - Sin coauthor_id: se crea.
+    - Los que ya estaban y no vienen en la lista: borrado lógico.
+    Debe llamarse dentro de transaction.atomic().
+    """
+    now = timezone.now()
+    existing = {
+        c.coauthor_id: c
+        for c in Coauthor.objects.filter(article=article, coauthor_delete=False)
+    }
+    kept_ids = set()
+
+    for item in coauthors:
+        coauthor_id = item["coauthor_id"]
+        if coauthor_id is not None:
+            current = existing.get(coauthor_id)
+            if current is None:
+                raise ValueError(f"El coautor {coauthor_id} no pertenece a este artículo.")
+            current.coauthor_fullname = item["coauthor_fullname"]
+            current.coauthor_email = item["coauthor_email"]
+            current.coauthor_collage = item["coauthor_collage"]
+            current.coauthor_active = True
+            current.coauthor_updated_by_id = actor_id
+            current.coauthor_updated_at = now
+            current.save()
+            kept_ids.add(coauthor_id)
+        else:
+            Coauthor.objects.create(
+                article=article,
+                coauthor_fullname=item["coauthor_fullname"],
+                coauthor_email=item["coauthor_email"],
+                coauthor_collage=item["coauthor_collage"],
+                coauthor_created_by_id=actor_id,
+            )
+
+    for coauthor_id, current in existing.items():
+        if coauthor_id not in kept_ids:
+            current.coauthor_delete = True
+            current.coauthor_active = False
+            current.coauthor_updated_by_id = actor_id
+            current.coauthor_updated_at = now
+            current.save()
 
 
 def article_collection_dispatch(request):
@@ -371,6 +492,14 @@ def detail_article(request, article_id):
     article["article_attached_url"] = latest_attachment["article_attached_url"] if latest_attachment else None
     article["article_attached_version"] = latest_attachment["article_attached_version"] if latest_attachment else None
     article["attachments"] = attachments
+    article["coauthors"] = queryDB("""
+        select coauthor_id, article_id, coauthor_fullname, coauthor_email, coauthor_collage
+        from coauthor
+        where article_id = %s
+          and coauthor_active = true
+          and coauthor_delete = false
+        order by coauthor_id
+    """, [article_id])
 
     return JsonResponse({
         "success": True,
@@ -406,23 +535,45 @@ def create_article(request):
 
     created_by_id = request.user.get("user_id")
 
-    article = Article.objects.create(
-        article_subject=subject,
-        article_description=data.get("article_description", ""),
-        topic_id_id=topic_id,
-        article=content,
-        article_date=data.get("article_date") or data.get("published_at"),
-        article_created_by_id=created_by_id,
-    )
-
-    attached_url = data.get("article_attached_url")
-    if attached_url:
-        ArticleAttached.objects.create(
-            article=article,
-            article_attached_url=attached_url,
-            article_attached_version="1.0",
-            article_attached_created_by_id=created_by_id,
+    coauthors = []
+    if "coauthors" in data:
+        coauthors, coauthors_error = _validate_coauthors(
+            data["coauthors"],
+            author_email=_user_email(created_by_id),
         )
+        if coauthors_error:
+            return JsonResponse({
+                "success": False,
+                "message": coauthors_error,
+                "data": None,
+            }, status=400)
+        if any(item["coauthor_id"] is not None for item in coauthors):
+            return JsonResponse({
+                "success": False,
+                "message": "Al crear un artículo los coautores no deben incluir coauthor_id.",
+                "data": None,
+            }, status=400)
+
+    with transaction.atomic():
+        article = Article.objects.create(
+            article_subject=subject,
+            article_description=data.get("article_description", ""),
+            topic_id_id=topic_id,
+            article=content,
+            article_date=data.get("article_date") or data.get("published_at"),
+            article_created_by_id=created_by_id,
+        )
+
+        attached_url = data.get("article_attached_url")
+        if attached_url:
+            ArticleAttached.objects.create(
+                article=article,
+                article_attached_url=attached_url,
+                article_attached_version="1.0",
+                article_attached_created_by_id=created_by_id,
+            )
+
+        _save_coauthors(article, coauthors, created_by_id)
 
     return JsonResponse({
         "success": True,
@@ -453,6 +604,33 @@ def update_article(request, article_id):
     data = _parse_body(request)
     if not data and request.POST:
         data = request.POST.dict()
+
+    coauthors = None
+    if "coauthors" in data:
+        coauthors, coauthors_error = _validate_coauthors(
+            data["coauthors"],
+            author_email=_user_email(article.article_created_by_id),
+        )
+        if coauthors_error:
+            return JsonResponse({
+                "success": False,
+                "message": coauthors_error,
+                "data": None,
+            }, status=400)
+        own_ids = set(
+            Coauthor.objects.filter(article=article, coauthor_delete=False)
+            .values_list("coauthor_id", flat=True)
+        )
+        unknown_ids = [
+            item["coauthor_id"] for item in coauthors
+            if item["coauthor_id"] is not None and item["coauthor_id"] not in own_ids
+        ]
+        if unknown_ids:
+            return JsonResponse({
+                "success": False,
+                "message": f"El coautor {unknown_ids[0]} no pertenece a este artículo.",
+                "data": None,
+            }, status=400)
 
     if "article_subject" in data:
         article.article_subject = data["article_subject"]
@@ -552,7 +730,18 @@ def update_article(request, article_id):
         )
 
 
-    article.save()
+    try:
+        with transaction.atomic():
+            article.save()
+            if coauthors is not None:
+                _save_coauthors(article, coauthors, updated_by_id)
+    except ValueError as exc:
+        return JsonResponse({
+            "success": False,
+            "message": str(exc),
+            "data": None,
+        }, status=400)
+
     return JsonResponse({
         "success": True,
         "message": "Artículo actualizado con éxito.",
