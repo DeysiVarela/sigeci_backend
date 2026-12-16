@@ -10,7 +10,6 @@ from .views import (
     create_article,
     update_article,
     delete_article,
-    activate_article,
     deactivate_article,
     assign_article_reviewers,
     submit_article_review,
@@ -28,7 +27,6 @@ urlpatterns = [
     re_path(r"^article/(?P<article_id>\d+)/?$", article_detail_dispatch, name="article-detail"),
     re_path(r"^article/(?P<article_id>\d+)/update/?$", update_article, name="article-update"),
     re_path(r"^article/(?P<article_id>\d+)/delete/?$", delete_article, name="article-delete"),
-    re_path(r"^article/(?P<article_id>\d+)/active/?$", activate_article, name="article-active"),
     re_path(r"^article/(?P<article_id>\d+)/inactive/?$", deactivate_article, name="article-inactive"),
     re_path(
         r"^article/(?P<article_id>\d+)/reviewers/assign/?$",
