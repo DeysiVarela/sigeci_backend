@@ -360,7 +360,8 @@ def list_articles(request):
                     on tp.topic_id = ar.topic_id
                 left join users u
                     on u.user_id = ar.article_created_by
-                where ar.article_delete = false
+                where ar.article_active = true
+                  and ar.article_delete = false
                 order by ar.article_id desc
             """, None)
         case "2":  # reviewer
@@ -395,6 +396,7 @@ def list_articles(request):
                 left join users u
                     on u.user_id = ar.article_created_by
                 where ar.article_created_by = %s
+                  and ar.article_active = true
                   and ar.article_delete = false
                 order by ar.article_id desc
             """, [user])
@@ -425,6 +427,7 @@ def detail_article(request, article_id):
                 left join users u
                     on u.user_id = ar.article_created_by
                 where ar.article_id = %s
+                  and ar.article_active = true
                   and ar.article_delete = false
                 limit 1
             """, [article_id])
@@ -462,6 +465,7 @@ def detail_article(request, article_id):
                     on u.user_id = ar.article_created_by
                 where ar.article_id = %s
                   and ar.article_created_by = %s
+                  and ar.article_active = true
                   and ar.article_delete = false
                 limit 1
             """, [article_id, user])
@@ -664,7 +668,7 @@ def update_article(request, article_id):
         }, status=405)
 
     try:
-        article = Article.objects.get(pk=article_id, article_delete=False)
+        article = Article.objects.get(pk=article_id, article_active=True, article_delete=False)
     except Article.DoesNotExist:
         return JsonResponse({
             "success": False,
@@ -852,11 +856,12 @@ def delete_article(request, article_id):
     }, status=200)
 
 
-def _set_article_active(request, article_id, active):
-    """Activa o desactiva un artículo (no es lo mismo que eliminarlo).
+@require_permission(endpoint="article", action="inactive")
+def deactivate_article(request, article_id):
+    """Deshabilitar un artículo (acción definitiva: no se vuelve a habilitar).
 
-    Admin: cualquier artículo. Autor: solo los suyos. Jurado: no puede.
-    Un artículo inactivo deja de verse para los jurados.
+    El artículo deja de aparecer en las consultas y en la agenda, pero se
+    conserva en la base de datos junto con su histórico. Solo el administrador.
     """
     if request.method not in ("PUT", "PATCH"):
         return JsonResponse({
@@ -865,21 +870,15 @@ def _set_article_active(request, article_id, active):
             "data": None,
         }, status=405)
 
-    profile = str(request.user.get("profile_id"))
-    user_id = request.user.get("user_id")
-    if profile not in ("1", "3"):
+    if str(request.user.get("profile_id")) != "1":
         return JsonResponse({
             "success": False,
             "message": "No tienes permisos para esta acción.",
             "data": None,
         }, status=403)
 
-    filters = {"pk": article_id, "article_delete": False}
-    if profile == "3":
-        filters["article_created_by_id"] = user_id
-
     try:
-        article = Article.objects.get(**filters)
+        article = Article.objects.get(pk=article_id, article_active=True, article_delete=False)
     except Article.DoesNotExist:
         return JsonResponse({
             "success": False,
@@ -887,28 +886,16 @@ def _set_article_active(request, article_id, active):
             "data": None,
         }, status=404)
 
-    article.article_active = active
-    article.article_updated_by_id = user_id
+    article.article_active = False
+    article.article_updated_by_id = request.user.get("user_id")
     article.article_updated_at = timezone.now()
     article.save(update_fields=["article_active", "article_updated_by", "article_updated_at"])
 
     return JsonResponse({
         "success": True,
-        "message": "Artículo activado con éxito." if active else "Artículo desactivado con éxito.",
-        "data": article.to_dict(),
+        "message": "Artículo deshabilitado con éxito.",
+        "data": None,
     }, status=200)
-
-
-@require_permission(endpoint="article", action="active")
-def activate_article(request, article_id):
-    """Activar un artículo."""
-    return _set_article_active(request, article_id, True)
-
-
-@require_permission(endpoint="article", action="inactive")
-def deactivate_article(request, article_id):
-    """Desactivar un artículo."""
-    return _set_article_active(request, article_id, False)
 
 
 @require_permission(endpoint="article", action="view")
