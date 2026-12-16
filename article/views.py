@@ -506,6 +506,72 @@ def detail_article(request, article_id):
         order by coauthor_id
     """, [article_id])
 
+    article["applications"] = queryDB("""
+        select
+            ap.application_id,
+            ap.article_id,
+            ap.event_id,
+            ev.event_name,
+            ev.event_date,
+            ap.application_status,
+            ap.application_created_at
+        from application ap
+        inner join event ev
+            on ev.event_id = ap.event_id
+        where ap.article_id = %s
+          and ap.application_active = true
+          and ap.application_delete = false
+        order by ap.application_id desc
+    """, [article_id])
+
+    # Evaluaciones del artículo, segmentadas por perfil:
+    # admin: todas, con el nombre del jurado; jurado: solo la suya;
+    # autor: todas pero anónimas, y el comentario solo cuando ya hay veredicto.
+    review_columns = """
+            rv.article_reviewer_id,
+            rv.article_attached_id,
+            att.article_attached_version,
+            rv.status,
+            case when rv.status in ('APPROVED', 'REJECTED') then rv.comment else null end as comment,
+            rv.article_reviewer_updated_at
+    """
+    review_from = """
+        from article_reviewer rv
+        inner join article_attached att
+            on att.article_attached_id = rv.article_attached_id
+            and att.article_attached_active = true
+            and att.article_attached_delete = false
+    """
+    review_where = """
+        where rv.article_id = %s
+          and rv.article_reviewer_active = true
+          and rv.article_reviewer_delete = false
+    """
+    review_order = " order by rv.article_attached_id, rv.article_reviewer_id"
+
+    if profile == "1":
+        article["reviews"] = queryDB(
+            "select " + review_columns + """,
+            rv.user_id,
+            trim(coalesce(ru.user_name, '') || ' ' || coalesce(ru.user_lastname, '')) as reviewer_name
+            """ + review_from + """
+        left join users ru
+            on ru.user_id = rv.user_id
+            """ + review_where + review_order,
+            [article_id],
+        )
+    elif profile == "2":
+        article["reviews"] = queryDB(
+            "select " + review_columns + review_from + review_where
+            + " and rv.user_id = %s" + review_order,
+            [article_id, user],
+        )
+    else:
+        article["reviews"] = queryDB(
+            "select " + review_columns + review_from + review_where + review_order,
+            [article_id],
+        )
+
     return JsonResponse({
         "success": True,
         "message": "Artículo obtenido con éxito.",
