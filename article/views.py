@@ -21,6 +21,9 @@ def _parse_body(request):
         return {}
 
 
+MAX_COAUTHORS = 10
+
+
 def _validate_coauthors(raw_coauthors, author_email=None):
     """Valida la lista `coauthors` recibida al crear o editar un artículo.
 
@@ -30,6 +33,8 @@ def _validate_coauthors(raw_coauthors, author_email=None):
     """
     if not isinstance(raw_coauthors, list):
         return None, "El campo 'coauthors' debe ser una lista."
+    if len(raw_coauthors) > MAX_COAUTHORS:
+        return None, f"Un artículo puede tener máximo {MAX_COAUTHORS} coautores."
 
     clean = []
     seen_emails = set()
