@@ -852,6 +852,65 @@ def delete_article(request, article_id):
     }, status=200)
 
 
+def _set_article_active(request, article_id, active):
+    """Activa o desactiva un artículo (no es lo mismo que eliminarlo).
+
+    Admin: cualquier artículo. Autor: solo los suyos. Jurado: no puede.
+    Un artículo inactivo deja de verse para los jurados.
+    """
+    if request.method not in ("PUT", "PATCH"):
+        return JsonResponse({
+            "success": False,
+            "message": "Método no permitido.",
+            "data": None,
+        }, status=405)
+
+    profile = str(request.user.get("profile_id"))
+    user_id = request.user.get("user_id")
+    if profile not in ("1", "3"):
+        return JsonResponse({
+            "success": False,
+            "message": "No tienes permisos para esta acción.",
+            "data": None,
+        }, status=403)
+
+    filters = {"pk": article_id, "article_delete": False}
+    if profile == "3":
+        filters["article_created_by_id"] = user_id
+
+    try:
+        article = Article.objects.get(**filters)
+    except Article.DoesNotExist:
+        return JsonResponse({
+            "success": False,
+            "message": "Artículo no encontrado.",
+            "data": None,
+        }, status=404)
+
+    article.article_active = active
+    article.article_updated_by_id = user_id
+    article.article_updated_at = timezone.now()
+    article.save(update_fields=["article_active", "article_updated_by", "article_updated_at"])
+
+    return JsonResponse({
+        "success": True,
+        "message": "Artículo activado con éxito." if active else "Artículo desactivado con éxito.",
+        "data": article.to_dict(),
+    }, status=200)
+
+
+@require_permission(endpoint="article", action="active")
+def activate_article(request, article_id):
+    """Activar un artículo."""
+    return _set_article_active(request, article_id, True)
+
+
+@require_permission(endpoint="article", action="inactive")
+def deactivate_article(request, article_id):
+    """Desactivar un artículo."""
+    return _set_article_active(request, article_id, False)
+
+
 @require_permission(endpoint="article", action="view")
 def assign_article_reviewers(request, article_id):
     """
