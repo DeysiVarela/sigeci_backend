@@ -1,6 +1,6 @@
 from django.test import SimpleTestCase
 
-from .views import _validate_coauthors
+from .views import MAX_COAUTHORS, _validate_coauthors
 
 
 class ValidateCoauthorsTests(SimpleTestCase):
@@ -45,3 +45,12 @@ class ValidateCoauthorsTests(SimpleTestCase):
         self.assertIsNotNone(_validate_coauthors([self.valid(coauthor_id="3")])[1])
         items = [self.valid(coauthor_id=3), self.valid(coauthor_email="b@u.edu", coauthor_id=3)]
         self.assertIsNotNone(_validate_coauthors(items)[1])
+
+    def test_maximo_diez_coautores(self):
+        self.assertEqual(MAX_COAUTHORS, 10)
+        diez = [self.valid(coauthor_email=f"c{i}@u.edu") for i in range(10)]
+        once = diez + [self.valid(coauthor_email="c10@u.edu")]
+        self.assertIsNone(_validate_coauthors(diez)[1])
+        clean, error = _validate_coauthors(once)
+        self.assertIsNone(clean)
+        self.assertIn("10", error)
