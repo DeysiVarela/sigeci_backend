@@ -29,7 +29,7 @@ def _error(message, status):
 
 @require_permission(endpoint="application", action="create")
 def create_application(request):
-    """Postular un artículo a un evento. Solo el autor dueño del artículo."""
+    """Postular un artículo a un evento. Solo el autor dueño del artículo y una sola postulación activa por artículo."""
     if request.method != "POST":
         return _error("Método no permitido.", 405)
 
@@ -61,13 +61,13 @@ def create_application(request):
     if event.event_date <= timezone.now():
         return _error("El evento ya ocurrió.", 400)
 
+    # Un artículo solo puede tener una postulación activa (a un único evento).
     if Application.objects.filter(
         article=article,
-        event=event,
         application_active=True,
         application_delete=False,
     ).exists():
-        return _error("El artículo ya está postulado a este evento.", 409)
+        return _error("El artículo ya está postulado a un evento.", 409)
 
     application = Application.objects.create(
         article=article,
