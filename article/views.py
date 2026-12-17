@@ -163,8 +163,6 @@ def article_detail_dispatch(request, article_id):
         return detail_article(request, article_id)
     if request.method in ("PUT", "PATCH"):
         return update_article(request, article_id)
-    if request.method == "DELETE":
-        return delete_article(request, article_id)
     return JsonResponse({
         "success": False,
         "message": "Método no permitido.",
@@ -821,38 +819,6 @@ def update_article(request, article_id):
         "success": True,
         "message": "Artículo actualizado con éxito.",
         "data": article.to_dict(),
-    }, status=200)
-
-
-@require_permission(endpoint="article", action="delete")
-def delete_article(request, article_id):
-    """Eliminar un artículo."""
-    if request.method != "DELETE":
-        return JsonResponse({
-            "success": False,
-            "message": "Método no permitido.",
-            "data": None,
-        }, status=405)
-
-    try:
-        article = Article.objects.get(pk=article_id, article_delete=False)
-    except Article.DoesNotExist:
-        return JsonResponse({
-            "success": False,
-            "message": "Artículo no encontrado.",
-            "data": None,
-        }, status=404)
-
-    article.article_delete = True
-    article.article_active = False
-    article.article_updated_by_id = request.user.get("user_id")
-    article.article_updated_at = timezone.now()
-    article.save(update_fields=["article_delete", "article_active", "article_updated_by", "article_updated_at"])
-
-    return JsonResponse({
-        "success": True,
-        "message": "Artículo eliminado exitosamente.",
-        "data": None,
     }, status=200)
 
 
