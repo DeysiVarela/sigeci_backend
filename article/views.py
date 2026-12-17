@@ -352,12 +352,22 @@ def list_articles(request):
                 select 
                     ar.*,
                     tp.topic_subject,
-                    trim(coalesce(u.user_name, '') || ' ' || coalesce(u.user_lastname, '')) as article_created_by_name
+                    trim(coalesce(u.user_name, '') || ' ' || coalesce(u.user_lastname, '')) as article_created_by_name,
+                    ap.application_status
                 from article ar
                 inner join topic tp
                     on tp.topic_id = ar.topic_id
                 left join users u
                     on u.user_id = ar.article_created_by
+                left join lateral (
+                    select a2.application_status
+                    from application a2
+                    where a2.article_id = ar.article_id
+                      and a2.application_active = true
+                      and a2.application_delete = false
+                    order by a2.application_id desc
+                    limit 1
+                ) ap on true
                 where ar.article_active = true
                   and ar.article_delete = false
                 order by ar.article_id desc
@@ -367,7 +377,8 @@ def list_articles(request):
                 select distinct
                     ar.*,
                     tp.topic_subject,
-                    trim(coalesce(u.user_name, '') || ' ' || coalesce(u.user_lastname, '')) as article_created_by_name
+                    trim(coalesce(u.user_name, '') || ' ' || coalesce(u.user_lastname, '')) as article_created_by_name,
+                    ap.application_status
                 from article ar
                 inner join topic tp
                     on tp.topic_id = ar.topic_id
@@ -378,6 +389,15 @@ def list_articles(request):
                     and rv.article_reviewer_delete = false
                 left join users u
                     on u.user_id = ar.article_created_by
+                left join lateral (
+                    select a2.application_status
+                    from application a2
+                    where a2.article_id = ar.article_id
+                      and a2.application_active = true
+                      and a2.application_delete = false
+                    order by a2.application_id desc
+                    limit 1
+                ) ap on true
                 where ar.article_active = true
                   and ar.article_delete = false
                 order by ar.article_id desc
@@ -387,12 +407,22 @@ def list_articles(request):
                 select 
                     ar.*,
                     tp.topic_subject,
-                    trim(coalesce(u.user_name, '') || ' ' || coalesce(u.user_lastname, '')) as article_created_by_name
+                    trim(coalesce(u.user_name, '') || ' ' || coalesce(u.user_lastname, '')) as article_created_by_name,
+                    ap.application_status
                 from article ar
                 inner join topic tp
                     on tp.topic_id = ar.topic_id
                 left join users u
                     on u.user_id = ar.article_created_by
+                left join lateral (
+                    select a2.application_status
+                    from application a2
+                    where a2.article_id = ar.article_id
+                      and a2.application_active = true
+                      and a2.application_delete = false
+                    order by a2.application_id desc
+                    limit 1
+                ) ap on true
                 where ar.article_created_by = %s
                   and ar.article_active = true
                   and ar.article_delete = false
