@@ -527,7 +527,8 @@ def detail_article(request, article_id):
     """, [article_id])
 
     # Evaluaciones del artículo, segmentadas por perfil:
-    # admin: todas, con el nombre del jurado; jurado: solo la suya;
+    # admin: todas, con el nombre del jurado;
+    # jurado: todas de forma anónima, marcando la suya con is_mine;
     # autor: todas pero anónimas, y el comentario solo cuando ya hay veredicto.
     review_columns = """
             rv.article_reviewer_id,
@@ -564,9 +565,10 @@ def detail_article(request, article_id):
         )
     elif profile == "2":
         article["reviews"] = queryDB(
-            "select " + review_columns + review_from + review_where
-            + " and rv.user_id = %s" + review_order,
-            [article_id, user],
+            "select " + review_columns + """,
+            case when rv.user_id = %s then true else false end as is_mine
+            """ + review_from + review_where + review_order,
+            [user, article_id],
         )
     else:
         article["reviews"] = queryDB(
@@ -727,7 +729,6 @@ def update_article(request, article_id):
 
     attached_url = data.get("article_attached_url")
 
-
     if attached_url:
         latest_att = article.attachments.filter(
             article_attached_active=True,
@@ -802,7 +803,6 @@ def update_article(request, article_id):
             article_attached_created_by_id=updated_by_id,
         )
 
-
     try:
         with transaction.atomic():
             article.save()
@@ -867,8 +867,8 @@ def deactivate_article(request, article_id):
 @require_permission(endpoint="article", action="view")
 def assign_article_reviewers(request, article_id):
     """
-    Asigna los tres revisores iniciales o replica los revisores originales
-    en las etapas de presentación y publicación.
+    Asigna los tres revisores iniciales (de forma manual o aleatoria) o replica
+    los revisores originales en las etapas de presentación y publicación.
     """
     if request.method != "POST":
         return JsonResponse({
@@ -939,28 +939,62 @@ def assign_article_reviewers(request, article_id):
 
                 reviewer_ids = data.get("reviewer_ids")
 
-                if not isinstance(reviewer_ids, list):
-                    return JsonResponse({
-                        "success": False,
-                        "message": "Debe enviar una lista reviewer_ids.",
-                        "data": None,
-                    }, status=400)
+                if reviewer_ids is None:
+                    # Asignación aleatoria de 3 revisores activos (excluyendo al autor del artículo).
+                    author_id = Article.objects.values_list(
+                        "article_created_by_id", flat=True
+                    ).get(pk=article_id)
 
-                try:
-                    reviewer_ids = [int(uid) for uid in reviewer_ids]
-                except (TypeError, ValueError):
-                    return JsonResponse({
-                        "success": False,
-                        "message": "Los identificadores de revisores deben ser números.",
-                        "data": None,
-                    }, status=400)
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            """
+                            SELECT user_id
+                            FROM (
+                                SELECT DISTINCT u.user_id
+                                FROM users u
+                                INNER JOIN user_profiles up
+                                    ON up.user_id = u.user_id
+                                WHERE up.profile_id = 2
+                                  AND u.user_active = TRUE
+                                  AND u.user_delete = FALSE
+                                  AND u.user_id IS DISTINCT FROM %s
+                            ) AS eligible_reviewers
+                            ORDER BY RANDOM()
+                            LIMIT 3
+                            """,
+                            [author_id],
+                        )
+                        reviewer_ids = [row[0] for row in cursor.fetchall()]
 
-                if len(reviewer_ids) != 3 or len(set(reviewer_ids)) != 3:
-                    return JsonResponse({
-                        "success": False,
-                        "message": "Debe seleccionar exactamente tres revisores diferentes.",
-                        "data": None,
-                    }, status=400)
+                    if len(reviewer_ids) != 3:
+                        return JsonResponse({
+                            "success": False,
+                            "message": "No hay suficientes revisores activos disponibles para asignación aleatoria.",
+                            "data": None,
+                        }, status=409)
+                else:
+                    if not isinstance(reviewer_ids, list):
+                        return JsonResponse({
+                            "success": False,
+                            "message": "Debe enviar una lista reviewer_ids.",
+                            "data": None,
+                        }, status=400)
+
+                    try:
+                        reviewer_ids = [int(uid) for uid in reviewer_ids]
+                    except (TypeError, ValueError):
+                        return JsonResponse({
+                            "success": False,
+                            "message": "Los identificadores de revisores deben ser números.",
+                            "data": None,
+                        }, status=400)
+
+                    if len(reviewer_ids) != 3 or len(set(reviewer_ids)) != 3:
+                        return JsonResponse({
+                            "success": False,
+                            "message": "Debe seleccionar exactamente tres revisores diferentes.",
+                            "data": None,
+                        }, status=400)
 
             else:
                 if not initial_attachment:
@@ -1033,18 +1067,20 @@ def assign_article_reviewers(request, article_id):
                             "data": None,
                         }, status=400)
 
-            # Verificar que todos sean usuarios con perfil Reviewer.
+            # Verificar que todos sean usuarios con perfil Reviewer (tabla intermedia user_profiles).
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT COUNT(DISTINCT user_id)
-                    FROM users
-                    WHERE user_id = ANY(%s)
-                      AND profile_id = 2
-                      AND user_active = TRUE
-                      AND user_delete = FALSE
+                    SELECT COUNT(DISTINCT u.user_id)
+                    FROM users u
+                    INNER JOIN user_profiles up
+                        ON up.user_id = u.user_id
+                    WHERE u.user_id = ANY(%s)
+                      AND up.profile_id = 2
+                      AND u.user_active = TRUE
+                      AND u.user_delete = FALSE
                     """,
-                    [reviewer_ids]
+                    [reviewer_ids],
                 )
                 valid_reviewers = cursor.fetchone()[0]
 
@@ -1074,7 +1110,7 @@ def assign_article_reviewers(request, article_id):
                     user_id=reviewer_id,
                     status="IN_REVIEW",
                     article_reviewer_created_by_id=actor_id,
-            )
+                )
 
         return JsonResponse({
             "success": True,
