@@ -22,4 +22,5 @@ urlpatterns = [
     path('api/v1/', include('article.urls')),
     path('api/v1/', include('uploads.urls')),
     path('api/v1/', include('event.urls')),
+    path('api/v1/', include('application.urls')),
 ]

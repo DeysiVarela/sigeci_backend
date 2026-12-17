@@ -94,6 +94,7 @@ INSTALLED_APPS = [
     'article',
     'dashboard',
     'event',
+    'application',
 ]
 
 MIDDLEWARE = [
