@@ -190,8 +190,13 @@ CREATE TABLE event(
     event_name VARCHAR(200) NOT NULL,
     event_description TEXT,
     event_address VARCHAR(255),
-    event_date timestamp with time zone NOT NULL
-        CONSTRAINT chk_event_date_weekday CHECK (EXTRACT(ISODOW FROM event_date) BETWEEN 1 AND 5),
+    event_date timestamp with time zone NOT NULL,
+    event_end_date DATE NOT NULL,
+
+    CONSTRAINT chk_event_date_weekday
+        CHECK (EXTRACT(ISODOW FROM event_date AT TIME ZONE 'America/Bogota') BETWEEN 1 AND 5),
+    CONSTRAINT chk_event_date_range
+        CHECK (event_end_date >= (event_date AT TIME ZONE 'America/Bogota')::date),
 
     -- Columnas de Auditoría
     event_created_by INT REFERENCES users (user_id),
@@ -230,6 +235,7 @@ COMMENT ON TABLE application IS 'Postulaciones/Aplicaciones de artículos a even
 CREATE TABLE schedule(
     schedule_id SERIAL PRIMARY KEY,
     event_id INT NOT NULL REFERENCES event (event_id),
+    schedule_date DATE NOT NULL,
     topic_id INT REFERENCES topic (topic_id),
     application_id INT REFERENCES application (application_id),
     schedule_hour TIME NOT NULL
@@ -252,6 +258,7 @@ CREATE INDEX IF NOT EXISTS idx_article_reviewer_user ON article_reviewer(user_id
 CREATE INDEX IF NOT EXISTS idx_application_article ON application(article_id);
 CREATE INDEX IF NOT EXISTS idx_application_event ON application(event_id);
 CREATE INDEX IF NOT EXISTS idx_schedule_event ON schedule(event_id);
+CREATE INDEX IF NOT EXISTS idx_schedule_event_date_hour ON schedule(event_id, schedule_date, schedule_hour);
 CREATE INDEX IF NOT EXISTS idx_schedule_topic ON schedule(topic_id);
 CREATE INDEX IF NOT EXISTS idx_schedule_application ON schedule(application_id);
 
