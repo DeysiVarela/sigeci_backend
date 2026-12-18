@@ -45,7 +45,52 @@ def _parse_schedule_time(value):
     return None
 
 
-def _get_topic_articles_for_event(event_id, topic_id):
+def _parse_event_end_date(value):
+    if not value:
+        return None
+    return parse_date(str(value).strip())
+
+
+def _event_date_range_error(start_date, end_date):
+    if start_date.isoweekday() > 5:
+        return "La fecha inicial del evento debe corresponder a un día hábil (lunes a viernes)."
+    if end_date < start_date:
+        return "La fecha final del evento no puede ser anterior a la fecha inicial."
+    return None
+
+
+def _build_initial_schedule_rows(event_id, start_date, end_date, topics):
+    rows = []
+    current_date = start_date
+    while current_date <= end_date:
+        for topic_index, topic in enumerate(topics):
+            slot_start = datetime.combine(current_date, time(8, 0))
+            slot_hour = (slot_start + timedelta(minutes=topic_index * 30)).time()
+            rows.append(Schedule(
+                event_id=event_id,
+                schedule_date=current_date,
+                topic_id=topic.topic_id,
+                application_id=None,
+                schedule_hour=slot_hour,
+            ))
+        current_date += timedelta(days=1)
+    return rows
+
+
+def _shift_schedule_dates(schedules, start_date_shift, start_date, end_date):
+    shifted_schedules = [
+        (schedule, schedule.schedule_date + timedelta(days=start_date_shift))
+        for schedule in schedules
+    ]
+    if any(
+        schedule_date < start_date or schedule_date > end_date
+        for _, schedule_date in shifted_schedules
+    ):
+        return None
+    return shifted_schedules
+
+
+def _get_topic_articles_for_event(event_id, topic_id, schedule_date):
     """
     Obtiene los artículos de un tópico ordenados según la programación oficial
     en `schedule` (`schedule.application_id` -> `article.article_id`) y su estado
@@ -68,6 +113,7 @@ def _get_topic_articles_for_event(event_id, topic_id):
             ON s.event_id = %s
            AND s.topic_id = a.topic_id
            AND s.application_id = a.article_id
+           AND s.schedule_date = %s
         LEFT JOIN LATERAL (
             SELECT
                 CASE
@@ -96,7 +142,7 @@ def _get_topic_articles_for_event(event_id, topic_id):
             a.article_id ASC
     """
     with connection.cursor() as cursor:
-        cursor.execute(sql, [event_id, topic_id])
+        cursor.execute(sql, [event_id, schedule_date, topic_id])
         rows = cursor.fetchall()
 
     return [
@@ -120,13 +166,17 @@ def _build_topics_summary(schedules, event_id=None):
 
     for item in schedules:
         tid = item.topic_id
-        key = tid if tid is not None else "unassigned"
+        key = (item.schedule_date, tid if tid is not None else "unassigned")
         if key not in index_by_topic:
             target_ev_id = event_id if event_id is not None else item.event_id
-            topic_articles = _get_topic_articles_for_event(target_ev_id, tid) if tid is not None else []
+            topic_articles = (
+                _get_topic_articles_for_event(target_ev_id, tid, item.schedule_date)
+                if tid is not None else []
+            )
 
             entry = {
                 "topic_order": len(grouped) + 1,
+                "schedule_date": item.schedule_date.isoformat() if item.schedule_date else None,
                 "topic_id": tid,
                 "topic_subject": item.topic.topic_subject if item.topic else "Sin tópico asignado",
                 "topic_description": item.topic.topic_description if item.topic else None,
@@ -168,7 +218,7 @@ def list_events(request):
 
     start_date = parse_date((request.GET.get("start_date") or "").strip())
     if start_date:
-        qs = qs.filter(event_date__date__gte=start_date)
+        qs = qs.filter(event_end_date__gte=start_date)
 
     end_date = parse_date((request.GET.get("end_date") or "").strip())
     if end_date:
@@ -198,28 +248,42 @@ def create_event(request):
     description = (data.get("event_description") or "").strip() or None
     address = (data.get("event_address") or "").strip() or None
     event_dt = _parse_event_datetime(data.get("event_date"))
+    event_end_date = _parse_event_end_date(data.get("event_end_date"))
 
     if not name:
         return JsonResponse({"success": False, "message": "El nombre del evento es obligatorio.", "data": None}, status=400)
     if event_dt is None:
         return JsonResponse({"success": False, "message": "La fecha del evento es obligatoria o tiene un formato inválido.", "data": None}, status=400)
-
-    local_dt = timezone.localtime(event_dt)
-    if local_dt.isoweekday() > 5:
+    if event_end_date is None:
         return JsonResponse({
             "success": False,
-            "message": "La fecha del evento debe corresponder a un día hábil (lunes a viernes).",
+            "message": "La fecha final del evento es obligatoria o tiene un formato inválido.",
             "data": None,
         }, status=400)
 
+    start_date = timezone.localtime(event_dt).date()
+    date_range_error = _event_date_range_error(start_date, event_end_date)
+    if date_range_error:
+        return JsonResponse({"success": False, "message": date_range_error, "data": None}, status=400)
+
     user_id = request.user.get("user_id") if isinstance(request.user, dict) else None
-    event = Event.objects.create(
-        event_name=name,
-        event_description=description,
-        event_address=address,
-        event_date=event_dt,
-        event_created_by_id=user_id,
+    topics = list(
+        Topic.objects.filter(topic_active=True, topic_delete=False).order_by("topic_id")
     )
+    with transaction.atomic():
+        event = Event.objects.create(
+            event_name=name,
+            event_description=description,
+            event_address=address,
+            event_date=event_dt,
+            event_end_date=event_end_date,
+            event_created_by_id=user_id,
+        )
+        schedule_rows = _build_initial_schedule_rows(
+            event.event_id, start_date, event_end_date, topics
+        )
+        if schedule_rows:
+            Schedule.objects.bulk_create(schedule_rows)
 
     return JsonResponse({
         "success": True,
@@ -241,7 +305,7 @@ def detail_event(request, event_id):
     schedules = list(
         Schedule.objects.select_related("event", "topic")
         .filter(event_id=event.event_id)
-        .order_by("schedule_hour", "schedule_id")
+        .order_by("schedule_date", "schedule_hour", "schedule_id")
     )
 
     payload = event.to_dict()
@@ -282,19 +346,72 @@ def update_event(request, event_id):
         event_dt = _parse_event_datetime(data.get("event_date"))
         if event_dt is None:
             return JsonResponse({"success": False, "message": "Formato de fecha inválido.", "data": None}, status=400)
-        local_dt = timezone.localtime(event_dt)
-        if local_dt.isoweekday() > 5:
-            return JsonResponse({
-                "success": False,
-                "message": "La fecha del evento debe corresponder a un día hábil (lunes a viernes).",
-                "data": None,
-            }, status=400)
+    else:
+        event_dt = event.event_date
+
+    if "event_end_date" in data:
+        event_end_date = _parse_event_end_date(data.get("event_end_date"))
+        if event_end_date is None:
+            return JsonResponse({"success": False, "message": "Formato de fecha final inválido.", "data": None}, status=400)
+    else:
+        event_end_date = event.event_end_date
+
+    start_date = timezone.localtime(event_dt).date()
+    date_range_error = _event_date_range_error(start_date, event_end_date)
+    if date_range_error:
+        return JsonResponse({"success": False, "message": date_range_error, "data": None}, status=400)
+
+    previous_start_date = timezone.localtime(event.event_date).date()
+    start_date_shift = (start_date - previous_start_date).days
+    date_range_changed = (
+        start_date != previous_start_date or event_end_date != event.event_end_date
+    )
+    schedules = list(Schedule.objects.filter(event_id=event.event_id))
+    shifted_schedules = _shift_schedule_dates(
+        schedules, start_date_shift, start_date, event_end_date
+    )
+    if shifted_schedules is None:
+        return JsonResponse({
+            "success": False,
+            "message": "El nuevo rango dejaría horarios existentes fuera del evento. Reorganiza esos horarios antes de cambiar las fechas.",
+            "data": None,
+        }, status=409)
+
+    if "event_date" in data:
         event.event_date = event_dt
+    event.event_end_date = event_end_date
 
     user_id = request.user.get("user_id") if isinstance(request.user, dict) else None
     event.event_updated_by_id = user_id
     event.event_updated_at = timezone.now()
-    event.save()
+
+    with transaction.atomic():
+        event.save()
+        if start_date_shift:
+            for schedule, schedule_date in shifted_schedules:
+                schedule.schedule_date = schedule_date
+            Schedule.objects.bulk_update(
+                [schedule for schedule, _ in shifted_schedules],
+                ["schedule_date"],
+            )
+        if date_range_changed:
+            topics = list(
+                Topic.objects.filter(topic_active=True, topic_delete=False).order_by("topic_id")
+            )
+            header_keys = {
+                (schedule.schedule_date, schedule.topic_id)
+                for schedule in schedules
+                if schedule.application_id is None and schedule.topic_id is not None
+            }
+            missing_rows = [
+                row
+                for row in _build_initial_schedule_rows(
+                    event.event_id, start_date, event_end_date, topics
+                )
+                if (row.schedule_date, row.topic_id) not in header_keys
+            ]
+            if missing_rows:
+                Schedule.objects.bulk_create(missing_rows)
 
     return JsonResponse({
         "success": True,
@@ -355,7 +472,14 @@ def list_schedules(request, event_id=None):
         except (TypeError, ValueError):
             return JsonResponse({"success": False, "message": "topic_id inválido.", "data": None}, status=400)
 
-    schedules = list(qs.order_by("event_id", "schedule_hour", "schedule_id"))
+    schedule_date_value = request.GET.get("schedule_date")
+    if schedule_date_value:
+        schedule_date = _parse_event_end_date(schedule_date_value)
+        if schedule_date is None:
+            return JsonResponse({"success": False, "message": "schedule_date inválida.", "data": None}, status=400)
+        qs = qs.filter(schedule_date=schedule_date)
+
+    schedules = list(qs.order_by("event_id", "schedule_date", "schedule_hour", "schedule_id"))
 
     return JsonResponse({
         "success": True,
@@ -376,15 +500,21 @@ def create_schedule(request):
     topic_id = data.get("topic_id")
     application_id = data.get("application_id")
     hour = _parse_schedule_time(data.get("schedule_hour"))
+    schedule_date = _parse_event_end_date(data.get("schedule_date"))
 
     if not event_id:
         return JsonResponse({"success": False, "message": "El event_id es obligatorio.", "data": None}, status=400)
+    if schedule_date is None:
+        return JsonResponse({"success": False, "message": "La schedule_date es obligatoria y debe tener formato YYYY-MM-DD.", "data": None}, status=400)
     if hour is None:
         return JsonResponse({"success": False, "message": "La hora (schedule_hour) es obligatoria en formato HH:MM.", "data": None}, status=400)
 
     event = Event.objects.filter(event_id=event_id).first()
     if event is None:
         return JsonResponse({"success": False, "message": "El evento indicado no existe.", "data": None}, status=404)
+    event_start_date = timezone.localtime(event.event_date).date()
+    if schedule_date < event_start_date or schedule_date > event.event_end_date:
+        return JsonResponse({"success": False, "message": "schedule_date debe estar dentro del rango del evento.", "data": None}, status=400)
 
     topic = None
     if topic_id is not None and topic_id != "":
@@ -392,15 +522,20 @@ def create_schedule(request):
         if topic is None:
             return JsonResponse({"success": False, "message": "El tópico indicado no existe o está inactivo.", "data": None}, status=404)
 
-    if Schedule.objects.filter(event_id=event.event_id, schedule_hour=hour).exists():
+    if Schedule.objects.filter(
+        event_id=event.event_id,
+        schedule_date=schedule_date,
+        schedule_hour=hour,
+    ).exists():
         return JsonResponse({
             "success": False,
-            "message": f"Ya existe una programación registrada a las {hour.strftime('%H:%M')} en este evento.",
+            "message": f"Ya existe una programación registrada a las {hour.strftime('%H:%M')} en esta fecha del evento.",
             "data": None,
         }, status=409)
 
     schedule = Schedule.objects.create(
         event=event,
+        schedule_date=schedule_date,
         topic=topic,
         application_id=int(application_id) if application_id not in (None, "") else None,
         schedule_hour=hour,
@@ -442,11 +577,24 @@ def update_schedule(request, schedule_id):
 
     data = _parse_body(request)
 
+    target_event = schedule.event
     if "event_id" in data and data.get("event_id"):
-        event = Event.objects.filter(event_id=data.get("event_id")).first()
-        if event is None:
+        target_event = Event.objects.filter(event_id=data.get("event_id")).first()
+        if target_event is None:
             return JsonResponse({"success": False, "message": "El evento indicado no existe.", "data": None}, status=404)
-        schedule.event = event
+
+    if "schedule_date" in data:
+        schedule_date = _parse_event_end_date(data.get("schedule_date"))
+        if schedule_date is None:
+            return JsonResponse({"success": False, "message": "Formato de schedule_date inválido.", "data": None}, status=400)
+    else:
+        schedule_date = schedule.schedule_date
+
+    event_start_date = timezone.localtime(target_event.event_date).date()
+    if schedule_date < event_start_date or schedule_date > target_event.event_end_date:
+        return JsonResponse({"success": False, "message": "schedule_date debe estar dentro del rango del evento.", "data": None}, status=400)
+    schedule.event = target_event
+    schedule.schedule_date = schedule_date
 
     if "topic_id" in data:
         topic_id = data.get("topic_id")
@@ -466,18 +614,23 @@ def update_schedule(request, schedule_id):
         hour = _parse_schedule_time(data.get("schedule_hour"))
         if hour is None:
             return JsonResponse({"success": False, "message": "Formato de hora inválido. Use HH:MM.", "data": None}, status=400)
-        conflict = (
-            Schedule.objects.filter(event_id=schedule.event_id, schedule_hour=hour)
-            .exclude(schedule_id=schedule.schedule_id)
-            .exists()
-        )
-        if conflict:
-            return JsonResponse({
-                "success": False,
-                "message": f"Ya existe otra programación a las {hour.strftime('%H:%M')} en este evento.",
-                "data": None,
-            }, status=409)
         schedule.schedule_hour = hour
+
+    conflict = (
+        Schedule.objects.filter(
+            event_id=target_event.event_id,
+            schedule_date=schedule.schedule_date,
+            schedule_hour=schedule.schedule_hour,
+        )
+        .exclude(schedule_id=schedule.schedule_id)
+        .exists()
+    )
+    if conflict:
+        return JsonResponse({
+            "success": False,
+            "message": f"Ya existe otra programación a las {schedule.schedule_hour.strftime('%H:%M')} en esta fecha del evento.",
+            "data": None,
+        }, status=409)
 
     schedule.save()
 
@@ -522,11 +675,21 @@ def reorder_event_topics(request, event_id):
     data = _parse_body(request)
     topic_ids = data.get("topic_ids")
     schedule_ids = data.get("schedule_ids")
+    schedule_date = _parse_event_end_date(data.get("schedule_date"))
+    if schedule_date is None:
+        return JsonResponse({
+            "success": False,
+            "message": "Debes enviar schedule_date en formato YYYY-MM-DD.",
+            "data": None,
+        }, status=400)
+    event_start_date = timezone.localtime(event.event_date).date()
+    if schedule_date < event_start_date or schedule_date > event.event_end_date:
+        return JsonResponse({"success": False, "message": "schedule_date debe estar dentro del rango del evento.", "data": None}, status=400)
 
     existing = list(
         Schedule.objects.select_related("event", "topic")
-        .filter(event_id=event.event_id)
-        .order_by("schedule_hour", "schedule_id")
+        .filter(event_id=event.event_id, schedule_date=schedule_date)
+        .order_by("schedule_date", "schedule_hour", "schedule_id")
     )
     if not existing:
         return JsonResponse({
@@ -590,8 +753,8 @@ def reorder_event_topics(request, event_id):
 
     refreshed = list(
         Schedule.objects.select_related("event", "topic")
-        .filter(event_id=event.event_id)
-        .order_by("schedule_hour", "schedule_id")
+        .filter(event_id=event.event_id, schedule_date=schedule_date)
+        .order_by("schedule_date", "schedule_hour", "schedule_id")
     )
 
     return JsonResponse({
@@ -622,6 +785,17 @@ def reorder_topic_articles(request, event_id, topic_id):
         return JsonResponse({"success": False, "message": "Evento no encontrado.", "data": None}, status=404)
 
     data = _parse_body(request)
+    schedule_date = _parse_event_end_date(data.get("schedule_date"))
+    if schedule_date is None:
+        return JsonResponse({
+            "success": False,
+            "message": "Debes enviar schedule_date en formato YYYY-MM-DD.",
+            "data": None,
+        }, status=400)
+    event_start_date = timezone.localtime(event.event_date).date()
+    if schedule_date < event_start_date or schedule_date > event.event_end_date:
+        return JsonResponse({"success": False, "message": "schedule_date debe estar dentro del rango del evento.", "data": None}, status=400)
+
     article_ids = data.get("article_ids")
     if not isinstance(article_ids, list) or not article_ids:
         return JsonResponse({
@@ -636,9 +810,9 @@ def reorder_topic_articles(request, event_id, topic_id):
                 """
                 SELECT MIN(schedule_hour)
                 FROM schedule
-                WHERE event_id = %s AND topic_id = %s
+                WHERE event_id = %s AND topic_id = %s AND schedule_date = %s
                 """,
-                [event.event_id, topic_id],
+                [event.event_id, topic_id, schedule_date],
             )
             row_base = cursor.fetchone()
             base_hour = row_base[0] if row_base and row_base[0] else time(8, 0)
@@ -651,9 +825,10 @@ def reorder_topic_articles(request, event_id, topic_id):
                 DELETE FROM schedule
                 WHERE event_id = %s
                   AND topic_id = %s
+                  AND schedule_date = %s
                   AND application_id IS NOT NULL
                 """,
-                [event.event_id, topic_id],
+                [event.event_id, topic_id, schedule_date],
             )
 
             for idx, raw_art_id in enumerate(article_ids):
@@ -677,13 +852,13 @@ def reorder_topic_articles(request, event_id, topic_id):
                 slot_hour = (base_dt + timedelta(minutes=idx)).time()
                 cursor.execute(
                     """
-                    INSERT INTO schedule (event_id, topic_id, application_id, schedule_hour)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO schedule (event_id, schedule_date, topic_id, application_id, schedule_hour)
+                    VALUES (%s, %s, %s, %s, %s)
                     """,
-                    [event.event_id, topic_id, art_id, slot_hour],
+                    [event.event_id, schedule_date, topic_id, art_id, slot_hour],
                 )
 
-    articles = _get_topic_articles_for_event(event.event_id, topic_id)
+    articles = _get_topic_articles_for_event(event.event_id, topic_id, schedule_date)
 
     return JsonResponse({
         "success": True,
