@@ -8,6 +8,7 @@ class Event(models.Model):
     event_description = models.TextField(blank=True, null=True)
     event_address = models.CharField(max_length=255, blank=True, null=True)
     event_date = models.DateTimeField()
+    event_end_date = models.DateField()
 
     event_created_by = models.ForeignKey(
         "users.User",
@@ -48,6 +49,7 @@ class Event(models.Model):
             "event_description": self.event_description,
             "event_address": self.event_address,
             "event_date": self.event_date.isoformat() if self.event_date else None,
+            "event_end_date": self.event_end_date.isoformat() if self.event_end_date else None,
             "event_created_by": self.event_created_by_id,
             "event_created_by_name": created_by_name,
             "event_created_at": self.event_created_at.isoformat() if self.event_created_at else None,
@@ -64,6 +66,7 @@ class Schedule(models.Model):
         db_column="event_id",
         related_name="schedules",
     )
+    schedule_date = models.DateField()
     topic = models.ForeignKey(
         Topic,
         null=True,
@@ -78,7 +81,7 @@ class Schedule(models.Model):
     class Meta:
         db_table = "schedule"
         managed = False
-        ordering = ["schedule_hour", "schedule_id"]
+        ordering = ["schedule_date", "schedule_hour", "schedule_id"]
 
     def __str__(self):
         return f"Schedule {self.schedule_id} - Event {self.event_id} @ {self.schedule_hour}"
@@ -88,6 +91,7 @@ class Schedule(models.Model):
             "schedule_id": self.schedule_id,
             "event_id": self.event_id,
             "event_name": self.event.event_name if self.event_id and self.event else None,
+            "schedule_date": self.schedule_date.isoformat() if self.schedule_date else None,
             "topic_id": self.topic_id,
             "topic_subject": self.topic.topic_subject if self.topic_id and self.topic else None,
             "topic_description": self.topic.topic_description if self.topic_id and self.topic else None,
