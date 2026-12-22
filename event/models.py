@@ -9,6 +9,13 @@ class Event(models.Model):
     event_address = models.CharField(max_length=255, blank=True, null=True)
     event_date = models.DateTimeField()
     event_end_date = models.DateField()
+    event_application_date = models.DateField(null=True, blank=True)
+    event_review_end_date = models.DateField(null=True, blank=True)
+    event_fix_application_date = models.DateField(null=True, blank=True)
+    event_fix_review_end_date = models.DateField(null=True, blank=True)
+    event_post_date = models.DateField(null=True, blank=True)
+    event_review_post_date = models.DateField(null=True, blank=True)
+    event_post_schedule = models.DateField(null=True, blank=True)
 
     event_created_by = models.ForeignKey(
         "users.User",
@@ -50,6 +57,13 @@ class Event(models.Model):
             "event_address": self.event_address,
             "event_date": self.event_date.isoformat() if self.event_date else None,
             "event_end_date": self.event_end_date.isoformat() if self.event_end_date else None,
+            "event_application_date": self.event_application_date.isoformat() if self.event_application_date else None,
+            "event_review_end_date": self.event_review_end_date.isoformat() if self.event_review_end_date else None,
+            "event_fix_application_date": self.event_fix_application_date.isoformat() if self.event_fix_application_date else None,
+            "event_fix_review_end_date": self.event_fix_review_end_date.isoformat() if self.event_fix_review_end_date else None,
+            "event_post_date": self.event_post_date.isoformat() if self.event_post_date else None,
+            "event_review_post_date": self.event_review_post_date.isoformat() if self.event_review_post_date else None,
+            "event_post_schedule": self.event_post_schedule.isoformat() if self.event_post_schedule else None,
             "event_created_by": self.event_created_by_id,
             "event_created_by_name": created_by_name,
             "event_created_at": self.event_created_at.isoformat() if self.event_created_at else None,

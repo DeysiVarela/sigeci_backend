@@ -525,6 +525,9 @@ def detail_article(request, article_id):
         if att.get("article_attached_url"):
             att["article_attached_url"] = generate_download_url(att["article_attached_url"])
 
+    if article.get("article_copyright_url"):
+        article["article_copyright_url"] = generate_download_url(article["article_copyright_url"])
+
     latest_attachment = attachments[0] if attachments else None
     article["article_attached_url"] = latest_attachment["article_attached_url"] if latest_attachment else None
     article["article_attached_version"] = latest_attachment["article_attached_version"] if latest_attachment else None
@@ -545,6 +548,14 @@ def detail_article(request, article_id):
             ap.event_id,
             ev.event_name,
             ev.event_date,
+            ev.event_end_date,
+            ev.event_application_date,
+            ev.event_review_end_date,
+            ev.event_fix_application_date,
+            ev.event_fix_review_end_date,
+            ev.event_post_date,
+            ev.event_review_post_date,
+            ev.event_post_schedule,
             ap.application_status,
             ap.application_created_at
         from application ap
@@ -665,7 +676,8 @@ def create_article(request):
             article_description=data.get("article_description", ""),
             topic_id_id=topic_id,
             article=content,
-            article_date=data.get("article_date") or data.get("published_at"),
+            article_date=data.get("article_date"),
+            article_copyright_url=(data.get("article_copyright_url") or "").strip() or None,
             article_created_by_id=created_by_id,
         )
 
@@ -752,12 +764,20 @@ def update_article(request, article_id):
     if "article_date" in data and data["article_date"]:
         article.article_date = data["article_date"]
 
+    if "article_copyright_url" in data:
+        copyright_url = (data.get("article_copyright_url") or "").strip()
+        article.article_copyright_url = copyright_url or None
+
     updated_by_id = request.user.get("user_id")
     if updated_by_id:
         article.article_updated_by_id = updated_by_id
     article.article_updated_at = timezone.now()
 
     attached_url = data.get("article_attached_url")
+    created_attachment = None
+    replaced_initial_attachment = None
+    next_version = None
+    event_deadlines = None
 
     if attached_url:
         latest_att = article.attachments.filter(
@@ -769,7 +789,59 @@ def update_article(request, article_id):
             next_version = "1.0"
 
         elif latest_att.article_attached_version == "1.0":
-            next_version = "2.0"
+            # Si aún no está ACEPTADO ni tiene veredictos, permitir reemplazar el PDF inicial (v1.0).
+            has_verdicts = ArticleReviewer.objects.filter(
+                article_attached=latest_att,
+                status__in=("APPROVED", "REJECTED"),
+                article_reviewer_active=True,
+                article_reviewer_delete=False,
+            ).exists()
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT
+                        ap.application_status,
+                        ev.event_application_date,
+                        ev.event_fix_application_date,
+                        ev.event_fix_review_end_date,
+                        ev.event_post_date,
+                        ev.event_review_post_date
+                    FROM application ap
+                    INNER JOIN event ev ON ev.event_id = ap.event_id
+                    WHERE ap.article_id = %s
+                      AND ap.application_active = TRUE
+                      AND ap.application_delete = FALSE
+                    ORDER BY ap.application_id DESC
+                    """,
+                    [article_id],
+                )
+                app_rows = cursor.fetchall()
+
+            application_statuses = {row[0] for row in app_rows}
+            event_deadlines = app_rows[0] if app_rows else None
+
+            if "ACEPTADO" in application_statuses:
+                next_version = "2.0"
+            elif not app_rows or (
+                not has_verdicts
+                and "CON AVAL PARA PRESENTACIÓN" not in application_statuses
+                and "CON AVAL PARA PUBLICACIÓN" not in application_statuses
+                and "RECHAZADO" not in application_statuses
+            ):
+                today = timezone.localtime(timezone.now()).date()
+                if event_deadlines and event_deadlines[1] is not None and today > event_deadlines[1]:
+                    return JsonResponse({
+                        "success": False,
+                        "message": f"La fecha límite para reemplazar la propuesta inicial ({event_deadlines[1].isoformat()}) ya cerró.",
+                        "data": None,
+                    }, status=400)
+                replaced_initial_attachment = latest_att
+            else:
+                return JsonResponse({
+                    "success": False,
+                    "message": "El artículo debe estar aceptado antes de registrar la versión para presentación.",
+                    "data": None,
+                }, status=409)
 
         elif latest_att.article_attached_version == "2.0":
             next_version = "3.0"
@@ -783,33 +855,50 @@ def update_article(request, article_id):
 
         # Validar que la postulación pueda avanzar a la siguiente etapa.
         if next_version in ("2.0", "3.0"):
+            today = timezone.localtime(timezone.now()).date()
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT application_status
-                    FROM application
-                    WHERE article_id = %s
-                      AND application_delete = FALSE
+                    SELECT
+                        ap.application_status,
+                        ev.event_fix_application_date,
+                        ev.event_fix_review_end_date,
+                        ev.event_post_date,
+                        ev.event_review_post_date
+                    FROM application ap
+                    INNER JOIN event ev ON ev.event_id = ap.event_id
+                    WHERE ap.article_id = %s
+                      AND ap.application_active = TRUE
+                      AND ap.application_delete = FALSE
+                    ORDER BY ap.application_id DESC
                     """,
                     [article_id]
                 )
-                application_statuses = {
-                    row[0] for row in cursor.fetchall()
-                }
+                app_rows = cursor.fetchall()
 
-            if not application_statuses:
+            if not app_rows:
                 return JsonResponse({
                     "success": False,
                     "message": "No existe una postulación activa para este artículo.",
                     "data": None,
                 }, status=404)
 
-            if next_version == "2.0" and "ACEPTADO" not in application_statuses:
-                return JsonResponse({
-                    "success": False,
-                    "message": "El artículo debe estar aceptado antes de registrar la versión para presentación.",
-                    "data": None,
-                }, status=409)
+            application_statuses = {row[0] for row in app_rows}
+            event_deadlines = app_rows[0]
+
+            if next_version == "2.0":
+                if "ACEPTADO" not in application_statuses:
+                    return JsonResponse({
+                        "success": False,
+                        "message": "El artículo debe estar aceptado antes de registrar la versión para presentación.",
+                        "data": None,
+                    }, status=409)
+                if event_deadlines[1] is not None and today > event_deadlines[1]:
+                    return JsonResponse({
+                        "success": False,
+                        "message": f"La fecha límite para entregar la versión corregida ({event_deadlines[1].isoformat()}) ya cerró.",
+                        "data": None,
+                    }, status=400)
 
             if next_version == "3.0":
                 if "CON AVAL PARA PRESENTACIÓN" not in application_statuses:
@@ -818,6 +907,12 @@ def update_article(request, article_id):
                         "message": "El artículo debe tener aval para presentación antes de registrar la versión para publicación.",
                         "data": None,
                     }, status=409)
+                if event_deadlines[3] is not None and today > event_deadlines[3]:
+                    return JsonResponse({
+                        "success": False,
+                        "message": f"La fecha límite para entregar la versión final ({event_deadlines[3].isoformat()}) ya cerró.",
+                        "data": None,
+                    }, status=400)
 
                 if not article.article_copyright_url or not article.article_copyright_url.strip():
                     return JsonResponse({
@@ -826,16 +921,35 @@ def update_article(request, article_id):
                         "data": None,
                     }, status=400)
 
-        ArticleAttached.objects.create(
-            article=article,
-            article_attached_url=attached_url,
-            article_attached_version=next_version,
-            article_attached_created_by_id=updated_by_id,
-        )
-
     try:
         with transaction.atomic():
             article.save()
+            if replaced_initial_attachment is not None:
+                replaced_initial_attachment.article_attached_url = attached_url
+                replaced_initial_attachment.article_attached_updated_by_id = updated_by_id
+                replaced_initial_attachment.article_attached_updated_at = timezone.now()
+                replaced_initial_attachment.save(update_fields=[
+                    "article_attached_url",
+                    "article_attached_updated_by",
+                    "article_attached_updated_at",
+                ])
+            elif attached_url:
+                created_attachment = ArticleAttached.objects.create(
+                    article=article,
+                    article_attached_url=attached_url,
+                    article_attached_version=next_version,
+                    article_attached_created_by_id=updated_by_id,
+                )
+                if next_version in ("2.0", "3.0"):
+                    deadline = None
+                    if event_deadlines:
+                        deadline = event_deadlines[2] if next_version == "2.0" else event_deadlines[4]
+                    _replicate_original_reviewers_for_attached(
+                        article.article_id,
+                        created_attachment,
+                        updated_by_id,
+                        evaluation_deadline=deadline,
+                    )
             if coauthors is not None:
                 _save_coauthors(article, coauthors, updated_by_id)
     except ValueError as exc:
@@ -890,6 +1004,269 @@ def deactivate_article(request, article_id):
     return JsonResponse({
         "success": True,
         "message": "Artículo deshabilitado con éxito.",
+        "data": None,
+    }, status=200)
+
+
+def _replicate_original_reviewers_for_attached(article_id, attached, actor_id, evaluation_deadline=None):
+    """Replica automáticamente los 3 revisores originales de v1.0 en v2.0 o v3.0."""
+    initial_attachment = ArticleAttached.objects.filter(
+        article_id=article_id,
+        article_attached_version="1.0",
+        article_attached_active=True,
+        article_attached_delete=False,
+    ).order_by("article_attached_id").first()
+
+    if not initial_attachment:
+        return []
+
+    original_reviewer_ids = list(
+        ArticleReviewer.objects.filter(
+            article_id=article_id,
+            article_attached=initial_attachment,
+            article_reviewer_active=True,
+            article_reviewer_delete=False,
+        ).values_list("user_id", flat=True).distinct()
+    )
+
+    if len(original_reviewer_ids) != 3:
+        return []
+
+    already_assigned = ArticleReviewer.objects.filter(
+        article_id=article_id,
+        article_attached=attached,
+        article_reviewer_active=True,
+        article_reviewer_delete=False,
+    ).exists()
+    if already_assigned:
+        return original_reviewer_ids
+
+    for reviewer_id in original_reviewer_ids:
+        ArticleReviewer.objects.create(
+            article_id=article_id,
+            article_attached=attached,
+            user_id=reviewer_id,
+            status="IN_REVIEW",
+            evaluation_deadline=evaluation_deadline,
+            article_reviewer_created_by_id=actor_id,
+        )
+    return original_reviewer_ids
+
+
+@require_permission(endpoint="article", action="view")
+def list_article_attachments(request, article_id):
+    """GET /api/v1/article/<article_id>/attachments - Lista las versiones adjuntas del artículo."""
+    if request.method != "GET":
+        return JsonResponse({"success": False, "message": "Método no permitido.", "data": None}, status=405)
+
+    attachments = queryDB("""
+        select *
+        from article_attached
+        where article_id = %s
+          and article_attached_active = true
+          and article_attached_delete = false
+        order by article_attached_id desc
+    """, [article_id])
+
+    for att in attachments:
+        if att.get("article_attached_url"):
+            att["article_attached_url"] = generate_download_url(att["article_attached_url"])
+
+    return JsonResponse({
+        "success": True,
+        "message": "Adjuntos obtenidos con éxito.",
+        "data": attachments,
+    }, status=200)
+
+
+@require_permission(endpoint="article", action="update")
+def create_article_attachment(request, article_id):
+    """POST /api/v1/article/<article_id>/attachments/create - Sube una nueva versión PDF del artículo."""
+    if request.method != "POST":
+        return JsonResponse({"success": False, "message": "Método no permitido.", "data": None}, status=405)
+
+    article = Article.objects.filter(pk=article_id, article_active=True, article_delete=False).first()
+    if not article:
+        return JsonResponse({"success": False, "message": "Artículo no encontrado.", "data": None}, status=404)
+
+    data = _parse_body(request)
+    attached_url = (data.get("article_attached_url") or "").strip()
+    if not attached_url:
+        return JsonResponse({
+            "success": False,
+            "message": "El campo 'article_attached_url' es obligatorio.",
+            "data": None,
+        }, status=400)
+
+    if "article_copyright_url" in data:
+        article.article_copyright_url = (data.get("article_copyright_url") or "").strip() or None
+
+    latest_att = article.attachments.filter(
+        article_attached_active=True,
+        article_attached_delete=False,
+    ).order_by("-article_attached_id").first()
+
+    if not latest_att:
+        next_version = "1.0"
+    elif latest_att.article_attached_version == "1.0":
+        next_version = "2.0"
+    elif latest_att.article_attached_version == "2.0":
+        next_version = "3.0"
+    else:
+        return JsonResponse({
+            "success": False,
+            "message": "El artículo ya tiene registrada su versión final para publicación.",
+            "data": None,
+        }, status=409)
+
+    event_deadlines = None
+    if next_version in ("2.0", "3.0"):
+        today = timezone.localtime(timezone.now()).date()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    ap.application_status,
+                    ev.event_fix_application_date,
+                    ev.event_fix_review_end_date,
+                    ev.event_post_date,
+                    ev.event_review_post_date
+                FROM application ap
+                INNER JOIN event ev ON ev.event_id = ap.event_id
+                WHERE ap.article_id = %s
+                  AND ap.application_active = TRUE
+                  AND ap.application_delete = FALSE
+                ORDER BY ap.application_id DESC
+                """,
+                [article_id],
+            )
+            app_rows = cursor.fetchall()
+
+        if not app_rows:
+            return JsonResponse({
+                "success": False,
+                "message": "No existe una postulación activa para este artículo.",
+                "data": None,
+            }, status=404)
+
+        statuses = {row[0] for row in app_rows}
+        event_deadlines = app_rows[0]
+
+        if next_version == "2.0":
+            if "ACEPTADO" not in statuses:
+                return JsonResponse({
+                    "success": False,
+                    "message": "El artículo debe estar aceptado antes de registrar la versión para presentación.",
+                    "data": None,
+                }, status=409)
+            if event_deadlines[1] is not None and today > event_deadlines[1]:
+                return JsonResponse({
+                    "success": False,
+                    "message": f"La fecha límite para entregar la versión corregida ({event_deadlines[1].isoformat()}) ya cerró.",
+                    "data": None,
+                }, status=400)
+
+        if next_version == "3.0":
+            if "CON AVAL PARA PRESENTACIÓN" not in statuses:
+                return JsonResponse({
+                    "success": False,
+                    "message": "El artículo debe tener aval para presentación antes de registrar la versión para publicación.",
+                    "data": None,
+                }, status=409)
+            if event_deadlines[3] is not None and today > event_deadlines[3]:
+                return JsonResponse({
+                    "success": False,
+                    "message": f"La fecha límite para entregar la versión final ({event_deadlines[3].isoformat()}) ya cerró.",
+                    "data": None,
+                }, status=400)
+            if not article.article_copyright_url or not article.article_copyright_url.strip():
+                return JsonResponse({
+                    "success": False,
+                    "message": "Debe adjuntar el documento de cesión de copyright.",
+                    "data": None,
+                }, status=400)
+
+    actor_id = request.user.get("user_id")
+    with transaction.atomic():
+        if "article_copyright_url" in data:
+            article.article_updated_by_id = actor_id
+            article.article_updated_at = timezone.now()
+            article.save(update_fields=["article_copyright_url", "article_updated_by", "article_updated_at"])
+
+        attached = ArticleAttached.objects.create(
+            article=article,
+            article_attached_url=attached_url,
+            article_attached_version=next_version,
+            article_attached_created_by_id=actor_id,
+        )
+        replicated_reviewers = []
+        if next_version in ("2.0", "3.0"):
+            deadline = None
+            if event_deadlines:
+                deadline = event_deadlines[2] if next_version == "2.0" else event_deadlines[4]
+            replicated_reviewers = _replicate_original_reviewers_for_attached(
+                article.article_id,
+                attached,
+                actor_id,
+                evaluation_deadline=deadline,
+            )
+
+    return JsonResponse({
+        "success": True,
+        "message": "Adjunto registrado con éxito.",
+        "data": {
+            "article_attached_id": attached.article_attached_id,
+            "article_id": article.article_id,
+            "article_attached_version": attached.article_attached_version,
+            "article_attached_url": generate_download_url(attached.article_attached_url),
+            "replicated_reviewers": replicated_reviewers,
+        },
+    }, status=201)
+
+
+@require_permission(endpoint="article", action="update")
+def delete_article_attachment(request, article_id, attached_id):
+    """DELETE /api/v1/article/<article_id>/attachments/<attached_id>/delete - Borrado lógico de un adjunto."""
+    if request.method not in ("DELETE", "POST"):
+        return JsonResponse({"success": False, "message": "Método no permitido.", "data": None}, status=405)
+
+    attached = ArticleAttached.objects.filter(
+        article_attached_id=attached_id,
+        article_id=article_id,
+        article_attached_active=True,
+        article_attached_delete=False,
+    ).first()
+    if not attached:
+        return JsonResponse({"success": False, "message": "Adjunto no encontrado.", "data": None}, status=404)
+
+    has_verdicts = ArticleReviewer.objects.filter(
+        article_attached=attached,
+        status__in=("APPROVED", "REJECTED"),
+        article_reviewer_active=True,
+        article_reviewer_delete=False,
+    ).exists()
+    if has_verdicts:
+        return JsonResponse({
+            "success": False,
+            "message": "No es posible eliminar una versión que ya tiene evaluaciones registradas.",
+            "data": None,
+        }, status=409)
+
+    actor_id = request.user.get("user_id")
+    attached.article_attached_active = False
+    attached.article_attached_delete = True
+    attached.article_attached_updated_by_id = actor_id
+    attached.article_attached_updated_at = timezone.now()
+    attached.save(update_fields=[
+        "article_attached_active",
+        "article_attached_delete",
+        "article_attached_updated_by",
+        "article_attached_updated_at",
+    ])
+
+    return JsonResponse({
+        "success": True,
+        "message": "Adjunto eliminado con éxito.",
         "data": None,
     }, status=200)
 
@@ -1162,6 +1539,207 @@ def assign_article_reviewers(request, article_id):
 
 
 @require_permission(endpoint="article", action="view")
+def update_article_reviewers(request, article_id):
+    """
+    PUT/PATCH /api/v1/article/<article_id>/reviewers/update
+    Permite al administrador editar/reasignar los 3 jurados de una versión
+    mientras no existan evaluaciones (APPROVED/REJECTED) registradas en esa versión.
+    """
+    if request.method not in ("PUT", "PATCH"):
+        return JsonResponse({
+            "success": False,
+            "message": "Método no permitido.",
+            "data": None,
+        }, status=405)
+
+    if str(request.user.get("profile_id")) != "1":
+        return JsonResponse({
+            "success": False,
+            "message": "Solo el administrador puede editar los jurados asignados.",
+            "data": None,
+        }, status=403)
+
+    data = _parse_body(request)
+    attached_id = data.get("article_attached_id")
+    actor_id = request.user.get("user_id")
+
+    if not attached_id:
+        return JsonResponse({
+            "success": False,
+            "message": "El campo article_attached_id es obligatorio.",
+            "data": None,
+        }, status=400)
+
+    attached = ArticleAttached.objects.filter(
+        article_attached_id=attached_id,
+        article_id=article_id,
+        article_attached_active=True,
+        article_attached_delete=False,
+    ).first()
+
+    if not attached:
+        return JsonResponse({
+            "success": False,
+            "message": "Versión del artículo no encontrada.",
+            "data": None,
+        }, status=404)
+
+    has_verdicts = ArticleReviewer.objects.filter(
+        article_id=article_id,
+        article_attached=attached,
+        status__in=("APPROVED", "REJECTED"),
+        article_reviewer_active=True,
+        article_reviewer_delete=False,
+    ).exists()
+
+    if has_verdicts:
+        return JsonResponse({
+            "success": False,
+            "message": "No es posible editar los jurados porque ya hay evaluaciones registradas en esta versión.",
+            "data": None,
+        }, status=409)
+
+    reviewer_ids = data.get("reviewer_ids")
+    author_id = Article.objects.values_list("article_created_by_id", flat=True).get(pk=article_id)
+
+    if reviewer_ids is None:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT user_id
+                FROM (
+                    SELECT DISTINCT u.user_id
+                    FROM users u
+                    INNER JOIN user_profiles up
+                        ON up.user_id = u.user_id
+                    WHERE up.profile_id = 2
+                      AND u.user_active = TRUE
+                      AND u.user_delete = FALSE
+                      AND u.user_id IS DISTINCT FROM %s
+                ) AS eligible_reviewers
+                ORDER BY RANDOM()
+                LIMIT 3
+                """,
+                [author_id],
+            )
+            reviewer_ids = [row[0] for row in cursor.fetchall()]
+
+        if len(reviewer_ids) != 3:
+            return JsonResponse({
+                "success": False,
+                "message": "No hay suficientes revisores activos disponibles para asignación aleatoria.",
+                "data": None,
+            }, status=409)
+    else:
+        if not isinstance(reviewer_ids, list):
+            return JsonResponse({
+                "success": False,
+                "message": "Debe enviar una lista reviewer_ids.",
+                "data": None,
+            }, status=400)
+        try:
+            reviewer_ids = [int(uid) for uid in reviewer_ids]
+        except (TypeError, ValueError):
+            return JsonResponse({
+                "success": False,
+                "message": "Los identificadores de revisores deben ser números.",
+                "data": None,
+            }, status=400)
+        if len(reviewer_ids) != 3 or len(set(reviewer_ids)) != 3:
+            return JsonResponse({
+                "success": False,
+                "message": "Debe seleccionar exactamente tres revisores diferentes.",
+                "data": None,
+            }, status=400)
+        if author_id in reviewer_ids:
+            return JsonResponse({
+                "success": False,
+                "message": "El autor del artículo no puede ser asignado como jurado.",
+                "data": None,
+            }, status=400)
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT COUNT(DISTINCT u.user_id)
+            FROM users u
+            INNER JOIN user_profiles up
+                ON up.user_id = u.user_id
+            WHERE u.user_id = ANY(%s)
+              AND up.profile_id = 2
+              AND u.user_active = TRUE
+              AND u.user_delete = FALSE
+            """,
+            [reviewer_ids],
+        )
+        valid_reviewers = cursor.fetchone()[0]
+
+    if valid_reviewers != 3:
+        return JsonResponse({
+            "success": False,
+            "message": "Todos los usuarios seleccionados deben ser revisores activos.",
+            "data": None,
+        }, status=400)
+
+    now = timezone.now()
+    with transaction.atomic():
+        # Desactivar los revisores actuales de esta versión que ya no estén seleccionados.
+        ArticleReviewer.objects.filter(
+            article_id=article_id,
+            article_attached=attached,
+            article_reviewer_active=True,
+            article_reviewer_delete=False,
+        ).exclude(user_id__in=reviewer_ids).update(
+            article_reviewer_active=False,
+            article_reviewer_delete=True,
+            article_reviewer_updated_by_id=actor_id,
+            article_reviewer_updated_at=now,
+        )
+
+        # Respetar la restricción UNIQUE (article_id, article_attached_id, user_id): reactivar/actualizar si ya existe en esta versión.
+        for reviewer_id in reviewer_ids:
+            existing = ArticleReviewer.objects.filter(
+                article_id=article_id,
+                article_attached=attached,
+                user_id=reviewer_id,
+            ).first()
+            if existing:
+                existing.status = "IN_REVIEW"
+                existing.comment = None
+                existing.article_reviewer_active = True
+                existing.article_reviewer_delete = False
+                existing.article_reviewer_updated_by_id = actor_id
+                existing.article_reviewer_updated_at = now
+                existing.save(update_fields=[
+                    "status",
+                    "comment",
+                    "article_reviewer_active",
+                    "article_reviewer_delete",
+                    "article_reviewer_updated_by",
+                    "article_reviewer_updated_at",
+                ])
+            else:
+                ArticleReviewer.objects.create(
+                    article_id=article_id,
+                    article_attached=attached,
+                    user_id=reviewer_id,
+                    status="IN_REVIEW",
+                    article_reviewer_created_by_id=actor_id,
+                )
+
+    return JsonResponse({
+        "success": True,
+        "message": "Jurados actualizados correctamente.",
+        "data": {
+            "article_id": article_id,
+            "article_attached_id": attached.article_attached_id,
+            "article_attached_version": attached.article_attached_version,
+            "reviewer_ids": reviewer_ids,
+        },
+    }, status=200)
+
+
+@require_permission(endpoint="article", action="view")
 def submit_article_review(request, reviewer_id):
     """
     Registra el voto del revisor autenticado sobre su propia asignación.
@@ -1209,6 +1787,43 @@ def submit_article_review(request, reviewer_id):
             "message": "No se pueden registrar evaluaciones sobre versiones anteriores del artículo.",
             "data": None,
         }, status=409)
+
+    # Validar fecha límite de revisión según la etapa del adjunto.
+    stage_version = assignment.article_attached.article_attached_version
+    today = timezone.localtime(timezone.now()).date()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT
+                ev.event_review_end_date,
+                ev.event_fix_review_end_date,
+                ev.event_review_post_date
+            FROM application ap
+            INNER JOIN event ev ON ev.event_id = ap.event_id
+            WHERE ap.article_id = %s
+              AND ap.application_active = TRUE
+              AND ap.application_delete = FALSE
+            ORDER BY ap.application_id DESC
+            LIMIT 1
+            """,
+            [assignment.article_id],
+        )
+        deadline_row = cursor.fetchone()
+
+    if deadline_row:
+        stage_deadline = None
+        if stage_version == "1.0":
+            stage_deadline = deadline_row[0]
+        elif stage_version == "2.0":
+            stage_deadline = deadline_row[1]
+        elif stage_version == "3.0":
+            stage_deadline = deadline_row[2]
+        if stage_deadline is not None and today > stage_deadline:
+            return JsonResponse({
+                "success": False,
+                "message": f"La fecha límite de revisión para esta etapa ({stage_deadline.isoformat()}) ya cerró.",
+                "data": None,
+            }, status=400)
 
     data = _parse_body(request)
     verdict = data.get("status")

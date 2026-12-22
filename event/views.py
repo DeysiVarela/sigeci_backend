@@ -51,6 +51,62 @@ def _parse_event_end_date(value):
     return parse_date(str(value).strip())
 
 
+EVENT_PHASE_DATE_FIELDS = (
+    "event_application_date",
+    "event_review_end_date",
+    "event_fix_application_date",
+    "event_fix_review_end_date",
+    "event_post_date",
+    "event_review_post_date",
+    "event_post_schedule",
+)
+
+
+def _parse_phase_dates(data, existing_event=None):
+    """Parsea y valida las 7 fechas límite de fase del evento."""
+    parsed = {}
+    for field in EVENT_PHASE_DATE_FIELDS:
+        if field in data:
+            raw = data.get(field)
+            if raw is None or str(raw).strip() == "":
+                parsed[field] = None
+            else:
+                d = parse_date(str(raw).strip())
+                if d is None:
+                    return None, f"Formato inválido para '{field}'. Use YYYY-MM-DD."
+                parsed[field] = d
+        elif existing_event is not None:
+            parsed[field] = getattr(existing_event, field)
+        else:
+            parsed[field] = None
+
+    sequence = [
+        ("event_application_date", "fecha límite de postulación"),
+        ("event_review_end_date", "fecha límite de revisión inicial"),
+        ("event_fix_application_date", "fecha límite de versión corregida"),
+        ("event_fix_review_end_date", "fecha límite de aval de presentación"),
+        ("event_post_date", "fecha límite de versión final"),
+        ("event_review_post_date", "fecha límite de aval de publicación"),
+    ]
+    prev_field = None
+    prev_label = None
+    prev_date = None
+    for field, label in sequence:
+        current = parsed.get(field)
+        if current is None:
+            continue
+        if prev_date is not None and current < prev_date:
+            return (
+                None,
+                f"La {label} ({field}) no puede ser anterior a la {prev_label} ({prev_field}).",
+            )
+        prev_field = field
+        prev_label = label
+        prev_date = current
+
+    return parsed, None
+
+
 def _event_date_range_error(start_date, end_date):
     if start_date.isoweekday() > 5:
         return "La fecha inicial del evento debe corresponder a un día hábil (lunes a viernes)."
@@ -92,9 +148,8 @@ def _shift_schedule_dates(schedules, start_date_shift, start_date, end_date):
 
 def _get_topic_articles_for_event(event_id, topic_id, schedule_date):
     """
-    Obtiene los artículos de un tópico ordenados según la programación oficial
-    en `schedule` (`schedule.application_id` -> `article.article_id`) y su estado
-    actual desde `article_reviewer.status`.
+    Obtiene los artículos postulados a un evento en un tópico ordenados según la programación oficial
+    en `schedule` (`schedule.application_id` -> `application.application_id` -> `article.article_id`).
     """
     if topic_id is None:
         return []
@@ -105,29 +160,22 @@ def _get_topic_articles_for_event(event_id, topic_id, schedule_date):
             a.article_subject,
             a.article_description,
             a.article_created_by,
-            COALESCE(rev.status, 'PENDING') AS article_status,
+            ap.application_id,
+            ap.application_status,
             MIN(s.schedule_hour) AS scheduled_hour,
             MIN(s.schedule_id) AS first_schedule_id
-        FROM article a
+        FROM application ap
+        INNER JOIN article a
+            ON a.article_id = ap.article_id
         LEFT JOIN schedule s
-            ON s.event_id = %s
+            ON s.event_id = ap.event_id
            AND s.topic_id = a.topic_id
-           AND s.application_id = a.article_id
+           AND s.application_id = ap.application_id
            AND s.schedule_date = %s
-        LEFT JOIN LATERAL (
-            SELECT
-                CASE
-                    WHEN BOOL_OR(ar.status = 'REJECTED') THEN 'REJECTED'
-                    WHEN COUNT(*) > 0 AND BOOL_AND(ar.status = 'APPROVED') THEN 'APPROVED'
-                    WHEN COUNT(*) > 0 THEN MAX(ar.status)
-                    ELSE 'PENDING'
-                END AS status
-            FROM article_reviewer ar
-            WHERE ar.article_id = a.article_id
-              AND ar.article_reviewer_active = TRUE
-              AND ar.article_reviewer_delete = FALSE
-        ) rev ON TRUE
-        WHERE a.topic_id = %s
+        WHERE ap.event_id = %s
+          AND ap.application_active = TRUE
+          AND ap.application_delete = FALSE
+          AND a.topic_id = %s
           AND a.article_active = TRUE
           AND a.article_delete = FALSE
         GROUP BY
@@ -135,14 +183,15 @@ def _get_topic_articles_for_event(event_id, topic_id, schedule_date):
             a.article_subject,
             a.article_description,
             a.article_created_by,
-            rev.status
+            ap.application_id,
+            ap.application_status
         ORDER BY
             MIN(s.schedule_hour) ASC NULLS LAST,
             MIN(s.schedule_id) ASC NULLS LAST,
             a.article_id ASC
     """
     with connection.cursor() as cursor:
-        cursor.execute(sql, [event_id, schedule_date, topic_id])
+        cursor.execute(sql, [schedule_date, event_id, topic_id])
         rows = cursor.fetchall()
 
     return [
@@ -151,9 +200,11 @@ def _get_topic_articles_for_event(event_id, topic_id, schedule_date):
             "article_subject": row[1],
             "article_description": row[2],
             "article_created_by": row[3],
-            "article_status": row[4],
+            "application_id": row[4],
+            "application_status": row[5],
+            "article_status": row[5],
             "article_order": idx,
-            "schedule_hour": row[5].strftime("%H:%M") if row[5] else None,
+            "schedule_hour": row[6].strftime("%H:%M") if row[6] else None,
         }
         for idx, row in enumerate(rows, start=1)
     ]
@@ -266,6 +317,10 @@ def create_event(request):
     if date_range_error:
         return JsonResponse({"success": False, "message": date_range_error, "data": None}, status=400)
 
+    phase_dates, phase_error = _parse_phase_dates(data)
+    if phase_error:
+        return JsonResponse({"success": False, "message": phase_error, "data": None}, status=400)
+
     user_id = request.user.get("user_id") if isinstance(request.user, dict) else None
     topics = list(
         Topic.objects.filter(topic_active=True, topic_delete=False).order_by("topic_id")
@@ -278,6 +333,7 @@ def create_event(request):
             event_date=event_dt,
             event_end_date=event_end_date,
             event_created_by_id=user_id,
+            **phase_dates,
         )
         schedule_rows = _build_initial_schedule_rows(
             event.event_id, start_date, event_end_date, topics
@@ -361,6 +417,10 @@ def update_event(request, event_id):
     if date_range_error:
         return JsonResponse({"success": False, "message": date_range_error, "data": None}, status=400)
 
+    phase_dates, phase_error = _parse_phase_dates(data, existing_event=event)
+    if phase_error:
+        return JsonResponse({"success": False, "message": phase_error, "data": None}, status=400)
+
     previous_start_date = timezone.localtime(event.event_date).date()
     start_date_shift = (start_date - previous_start_date).days
     date_range_changed = (
@@ -380,6 +440,8 @@ def update_event(request, event_id):
     if "event_date" in data:
         event.event_date = event_dt
     event.event_end_date = event_end_date
+    for field, value in phase_dates.items():
+        setattr(event, field, value)
 
     user_id = request.user.get("user_id") if isinstance(request.user, dict) else None
     event.event_updated_by_id = user_id
@@ -836,17 +898,24 @@ def reorder_topic_articles(request, event_id, topic_id):
 
                 cursor.execute(
                     """
-                    SELECT article_id
-                    FROM article
-                    WHERE article_id = %s
-                      AND topic_id = %s
-                      AND article_active = TRUE
-                      AND article_delete = FALSE
+                    SELECT ap.application_id
+                    FROM application ap
+                    INNER JOIN article a
+                        ON a.article_id = ap.article_id
+                    WHERE ap.event_id = %s
+                      AND ap.article_id = %s
+                      AND ap.application_active = TRUE
+                      AND ap.application_delete = FALSE
+                      AND a.topic_id = %s
+                      AND a.article_active = TRUE
+                      AND a.article_delete = FALSE
+                    ORDER BY ap.application_id DESC
                     LIMIT 1
                     """,
-                    [art_id, topic_id],
+                    [event.event_id, art_id, topic_id],
                 )
-                if not cursor.fetchone():
+                app_row = cursor.fetchone()
+                if not app_row:
                     continue
 
                 slot_hour = (base_dt + timedelta(minutes=idx)).time()
@@ -855,7 +924,7 @@ def reorder_topic_articles(request, event_id, topic_id):
                     INSERT INTO schedule (event_id, schedule_date, topic_id, application_id, schedule_hour)
                     VALUES (%s, %s, %s, %s, %s)
                     """,
-                    [event.event_id, schedule_date, topic_id, art_id, slot_hour],
+                    [event.event_id, schedule_date, topic_id, app_row[0], slot_hour],
                 )
 
     articles = _get_topic_articles_for_event(event.event_id, topic_id, schedule_date)
