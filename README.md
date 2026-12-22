@@ -153,3 +153,19 @@ DEMO_USER_PASSWORD=DemoPass123!
 únicamente la clave pública (`VITE_RECAPTCHA_SITE_KEY`). Las credenciales
 `DEMO_USER_*` son temporales para pruebas locales, hasta integrar el sistema de
 usuarios real.
+
+## 9. Pruebas de API de eventos
+
+Desde la raíz del backend, ejecuta las pruebas de eventos con una base de datos
+SQLite en memoria. Esta configuración evita conectarse a la base de datos
+definida en `.env`:
+
+```powershell
+python manage.py test event.tests --settings=config.test_settings
+```
+
+La suite verifica la generación de horarios por tópico y fecha, la validación
+del rango del evento, el desplazamiento de horarios al cambiar el inicio, la
+creación/consulta/reordenamiento por fecha y la atomicidad de la creación. Estas
+pruebas validan el comportamiento de la API; no sustituyen una validación de
+compatibilidad específica con PostgreSQL.
