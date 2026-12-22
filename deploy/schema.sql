@@ -175,7 +175,10 @@ CREATE TABLE article_reviewer(
     article_reviewer_created_by INT REFERENCES users (user_id),
     article_reviewer_created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
     article_reviewer_updated_by INT REFERENCES users (user_id),
-    article_reviewer_updated_at timestamp with time zone
+    article_reviewer_updated_at timestamp with time zone,
+
+    CONSTRAINT unique_article_reviewer
+        UNIQUE (article_id, article_attached_id, user_id)
 );
 
 COMMENT ON TABLE article_reviewer IS 'Asignaciones de revisión y veredictos (REJECTED | APPROVED) de artículos';
@@ -192,6 +195,13 @@ CREATE TABLE event(
     event_address VARCHAR(255),
     event_date timestamp with time zone NOT NULL,
     event_end_date DATE NOT NULL,
+    event_application_date DATE,
+    event_review_end_date DATE,
+    event_fix_application_date DATE,
+    event_fix_review_end_date DATE,
+    event_post_date DATE,
+    event_review_post_date DATE,
+    event_post_schedule DATE,
 
     CONSTRAINT chk_event_date_weekday
         CHECK (EXTRACT(ISODOW FROM event_date AT TIME ZONE 'America/Bogota') BETWEEN 1 AND 5),
